@@ -1,0 +1,35 @@
+# 비밀 정보
+.env
+.env.*
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+.claude/settings.local.json
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.ipynb_checkpoints/
+
+# 모델·데이터 (용량 큼)
+*.pt
+*.pth
+*.onnx
+*.engine
+*.trt
+*.ckpt
+*.safetensors
+data/
+datasets/
+outputs/
+runs/
+
+# OS·에디터
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
