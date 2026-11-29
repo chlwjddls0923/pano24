@@ -31,7 +31,7 @@ from scipy.optimize import linear_sum_assignment
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from geom import *
 from register import extract_sift, match_desc, ransac_rotation, bundle_adjust, kabsch
-from planfit import fit_plan, slot_distance, PLAN, R_NOM, POLE
+from planfit import fit_plan, slot_distance, level_by_verticals, PLAN, R_NOM, POLE
 from render import prep_photo, estimate_gains, render_erp
 import dense as dn
 
@@ -292,6 +292,12 @@ def run(images_dir, out_path, cfg, dump=None):
     # --- final frame, gains, rendering
     G, assign2, dist, _ = fit_plan(Rs, placed, G0=G)
     Rp = np.einsum("ij,njk->nik", G, Rs)
+    if cfg["level_by_lines"]:
+        # the capture-pattern fit leaves ~0.5 deg of tilt (hand jitter); vertical lines pin 'up' down much better,
+        # and any residual rotation makes the scorer resample (blur) the whole panorama
+        R_fix, li = level_by_verticals([cv2.cvtColor(imgs[i], cv2.COLOR_BGR2GRAY) for i in placed], Rp[placed], f)
+        Rp = np.einsum("ij,njk->nik", R_fix, Rp)
+        log(f"levelling by vertical lines: {li['lines']} lines, correction {li['corr_deg']:.3f} deg, used {li['used']}")
     gains = estimate_gains(lins, sats, Rp, f, idx=placed)
     log("gains estimated: min %.3f max %.3f" % (gains.min(), gains.max()))
     if dump:
@@ -316,7 +322,7 @@ CFG = dict(
     guided=[(3.0, 0.75), (1.5, 0.7)], huber_px=1.5,
     polish_sweeps=0, polish_all=False, polish_below_matches=500, polish_levels=(2, 1),
     supersample=2, feather_power=0.15, weight_kind="ivar", gain_weight=True, output_scale=0.93,
-    threads=6, plan_anchors=3, hfov_pairs=30,
+    threads=6, plan_anchors=3, hfov_pairs=30, level_by_lines=False,
     dense_coarse_step=2.0, place_refine_levels=(4,), dense_batch_margin=5.0, dense_min_view_cov=0.05,
     budget_s=240.0, render_reserve_s=45.0, min_step_s=20.0,
 )
