@@ -91,7 +91,7 @@ def eval_candidates(tgt, R_batch, V, cov, Rv, fv, T=20.0, min_overlap=0.10, gain
     for b0 in range(0, B, chunk):
         Rb = np.asarray(R_batch[b0:b0 + chunk])
         M = np.einsum("ji,bjk->bik", Rv, Rb).astype(np.float32)          # Rv^T R
-        v = np.einsum("bij,nj->bni", M, tgt.rays)
+        v = np.matmul(tgt.rays[None], M.transpose(0, 2, 1))              # (b,N,3), BLAS
         z = v[..., 2]
         ok = z > 0.05
         zs = np.where(ok, z, 1.0)
@@ -103,8 +103,9 @@ def eval_candidates(tgt, R_batch, V, cov, Rv, fv, T=20.0, min_overlap=0.10, gain
         val = ok & (c > 0.999) & tgt.ok[None, :]
         nval = val.sum(1)
         U = tgt.col[None]                                                # (1,N,3)
-        vm = val[..., None]
-        sUU = (U * U * vm).sum(1); sUV = (U * ref * vm).sum(1)
+        vf = val.astype(np.float32)
+        sUU = vf @ (tgt.col * tgt.col)                                    # (b,3)
+        sUV = np.einsum("bn,bnc->bc", vf, ref * U)
         g = np.clip(sUV / np.maximum(sUU, 1e-6), gain_lim[0], gain_lim[1])       # (b,3)
         e2 = ((U * g[:, None, :] - ref) ** 2).mean(2)                    # (b,N)
         e2 = np.minimum(e2, T * T) * val

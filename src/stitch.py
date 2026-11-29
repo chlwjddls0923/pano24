@@ -225,7 +225,7 @@ def run(images_dir, out_path, cfg, dump=None):
         k = int(np.argmax(margins))
         a, b = r[k], cidx[k]
         i, s = unplaced[a], free[b]
-        R, c2 = dn.refine(pyr, i, cand[(a, b)], placed, Rs, f, gains, levels=(4, 2, 1))
+        R, c2 = dn.refine(pyr, i, cand[(a, b)], placed, Rs, f, gains, levels=cfg["place_refine_levels"])
         Rs[i] = R; assign[i] = s
         placed.append(i); unplaced.remove(i); dense_placed.append(i)
         log(f"photo {names[i]} placed by direct alignment in slot {s + 1} (cost {C[a, b]:.2f}, margin x{margins[k]:.1f})")
@@ -278,7 +278,7 @@ CFG = dict(
     guided=[(3.0, 0.75), (1.5, 0.7)], huber_px=1.5,
     polish_sweeps=0, polish_all=False, polish_below_matches=500, polish_levels=(2, 1),
     supersample=2, feather_power=0.15, weight_kind="ivar", gain_weight=True, output_scale=0.93,
-    dense_coarse_step=2.0,
+    dense_coarse_step=2.0, place_refine_levels=(4,),
     budget_s=240.0, render_reserve_s=45.0, min_step_s=20.0,
 )
 
