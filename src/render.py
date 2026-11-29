@@ -1,6 +1,8 @@
 """Warping photos onto the sphere (ERP), photometric calibration and blending."""
 import numpy as np
 import cv2
+from concurrent.futures import ThreadPoolExecutor
+from threadpoolctl import threadpool_limits
 from geom import *
 
 _DIRS = {}
@@ -190,7 +192,7 @@ def fill_pushpull(val, wgt, thr=0.5):
 
 
 def render_erp(lins, clips, Rs, f, gains, idx=None, W=2048, ss=3, power=1.0, kind="linear",
-               interp=cv2.INTER_CUBIC, strip=32, stats=None, gain_weight=False):
+               interp=cv2.INTER_CUBIC, strip=32, stats=None, gain_weight=False, threads=1):
     """Blend the photos into an ERP of width W.  Rendered at ss x resolution in horizontal strips and
     box-filtered down (the ground truth is a 3x3 box average of its source).  Clipped channels are left
     out of the average; where every photo is clipped the value is filled from the surroundings and kept
@@ -206,7 +208,7 @@ def render_erp(lins, clips, Rs, f, gains, idx=None, W=2048, ss=3, power=1.0, kin
     lb_f = np.zeros((H, W, 3), np.float32); cov_f = np.zeros((H, W), np.float32)
     lon = ((np.arange(Wb) + 0.5) / Wb - 0.5) * 2 * np.pi
     sl, cl = np.sin(lon).astype(np.float32), np.cos(lon).astype(np.float32)
-    for r0 in range(0, H, strip):
+    def do_strip(r0):                      # strips are independent -> one thread each
         r1 = min(r0 + strip, H)
         v0, v1 = r0 * ss, r1 * ss
         lat = (0.5 - (np.arange(v0, v1) + 0.5) / Hb) * np.pi
@@ -241,6 +243,9 @@ def render_erp(lins, clips, Rs, f, gains, idx=None, W=2048, ss=3, power=1.0, kin
         shp = (r1 - r0, ss, W, ss)
         num_f[r0:r1] = num.reshape(shp + (3,)).sum((1, 3)); den_f[r0:r1] = den.reshape(shp + (3,)).sum((1, 3))
         lb_f[r0:r1] = lb.reshape(shp + (3,)).max((1, 3)); cov_f[r0:r1] = cov.reshape(shp).sum((1, 3))
+    with threadpool_limits(1, user_api="blas"):
+        with ThreadPoolExecutor(max(1, threads)) as ex:
+            list(ex.map(do_strip, range(0, H, strip)))
     known = den_f > 1e-5
     out = np.where(known, num_f / np.maximum(den_f, 1e-9), 0).astype(np.float32)
     n_fill = int((~known).sum())

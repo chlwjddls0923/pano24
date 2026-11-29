@@ -211,17 +211,22 @@ def run(images_dir, out_path, cfg, dump=None):
         free = [s for s in range(24) if s not in set(assign[i] for i in placed)]
         C = np.full((len(unplaced), len(free)), 1e9); cand = {}
         out_of_time = False
-        views = {}
-        for a, i in enumerate(unplaced):
-            for b, s in enumerate(free):
-                if time_left() < cfg["min_step_s"]:
-                    out_of_time = True; break
-                if s not in views:
-                    views[s] = dn.SlotView(pyr, G, s, PLAN, placed, Rs, f, gains)
-                c, R, ov = dn.coarse_search(pyr, i, G, s, PLAN, placed, Rs, f, gains, view=views[s], coarse_step=cfg["dense_coarse_step"])
+        jobs = [(a, b) for a in range(len(unplaced)) for b in range(len(free))]
+
+        def search(ab):
+            if time_left() < cfg["min_step_s"]:
+                return None
+            return dn.coarse_search(pyr, unplaced[ab[0]], G, free[ab[1]], PLAN, placed, Rs, f, gains,
+                                    view=views[free[ab[1]]], coarse_step=cfg["dense_coarse_step"])
+        with threadpool_limits(1, user_api="blas"):
+            with ThreadPoolExecutor(cfg["threads"]) as ex:
+                views = dict(zip(free, ex.map(lambda s: dn.SlotView(pyr, G, s, PLAN, placed, Rs, f, gains), free)))
+                found = list(ex.map(search, jobs))
+        if any(r is None for r in found):
+            out_of_time = True
+        else:
+            for (a, b), (c, R, ov) in zip(jobs, found):
                 C[a, b] = c; cand[(a, b)] = R
-            if out_of_time:
-                break
         if out_of_time:
             log(f"time budget: {len(unplaced)} photo(s) left out of the panorama:", [names[i] for i in unplaced])
             break
@@ -271,7 +276,7 @@ def run(images_dir, out_path, cfg, dump=None):
     if out_path is None:
         return
     st = {}
-    erp = render_erp(lins, clips, Rp, f, gains, idx=placed, W=2048, ss=cfg["supersample"], power=cfg["feather_power"], kind=cfg["weight_kind"],
+    erp = render_erp(lins, clips, Rp, f, gains, idx=placed, W=2048, ss=cfg["supersample"], power=cfg["feather_power"], kind=cfg["weight_kind"], threads=cfg["threads"],
                      gain_weight=cfg["gain_weight"], stats=st)
     erp = erp * cfg["output_scale"]
     out = np.clip(erp + 0.5, 0, 255).astype(np.uint8)
