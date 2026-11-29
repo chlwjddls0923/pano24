@@ -16,6 +16,7 @@ Pipeline
 Usage: python stitch.py --images DIR --out result.png
 """
 import argparse
+import ast
 import itertools
 import os
 import sys
@@ -231,6 +232,25 @@ def run(images_dir, out_path, cfg, dump=None):
             log(f"time budget: {len(unplaced)} photo(s) left out of the panorama:", [names[i] for i in unplaced])
             break
         r, cidx = linear_sum_assignment(np.minimum(C, 1e6))
+        if cfg["dense_batch_margin"] and len(unplaced) > 1:
+            # place every confident assignment of this round at once (finite cost, clear margin to the
+            # photo's next-best slot); the rest is searched again next round with the new photos as reference
+            acc = []
+            for a, b in zip(r, cidx):
+                alt = np.delete(C[a], b)
+                mg = (alt.min() if len(alt) else 1e9) / max(C[a, b], 1e-6)
+                if C[a, b] < 1e8 and mg >= cfg["dense_batch_margin"]:
+                    acc.append((mg, a, b))
+            if len(acc) > 1:
+                for mg, a, b in sorted(acc, reverse=True):
+                    i, s = unplaced[a], free[b]
+                    R, c2 = dn.refine(pyr, i, cand[(a, b)], placed, Rs, f, gains, levels=cfg["place_refine_levels"])
+                    Rs[i] = R; assign[i] = s; dense_placed.append(i)
+                    log(f"photo {names[i]} placed by direct alignment in slot {s + 1} (cost {C[a, b]:.2f}, margin x{mg:.1f}, batch)")
+                for mg, a, b in acc:
+                    placed.append(unplaced[a])
+                unplaced = [i for i in unplaced if i not in placed]
+                continue
         # most confident assignment first (largest margin to the best alternative slot of that photo)
         margins = []
         for a, b in zip(r, cidx):
@@ -293,7 +313,7 @@ CFG = dict(
     polish_sweeps=0, polish_all=False, polish_below_matches=500, polish_levels=(2, 1),
     supersample=2, feather_power=0.15, weight_kind="ivar", gain_weight=True, output_scale=0.93,
     threads=6, plan_anchors=3, hfov_pairs=30,
-    dense_coarse_step=2.0, place_refine_levels=(4,),
+    dense_coarse_step=2.0, place_refine_levels=(4,), dense_batch_margin=5.0,
     budget_s=240.0, render_reserve_s=45.0, min_step_s=20.0,
 )
 
@@ -318,7 +338,7 @@ if __name__ == "__main__":
     cfg = dict(CFG)
     for kv in a.set + [x for x in os.environ.get("STITCH_SET", "").split(";") if x.strip()]:
         k, v = kv.strip().split("=", 1)
-        cfg[k] = eval(v, {}, {})
+        cfg[k] = ast.literal_eval(v)
     try:
         run(a.images, a.out, cfg, a.dump)
     except Exception:
