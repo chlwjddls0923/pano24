@@ -217,6 +217,10 @@ def run(images_dir, out_path, cfg, dump=None):
         def search(ab):
             if time_left() < cfg["min_step_s"]:
                 return None
+            sv = views[free[ab[1]]]
+            if sv.cov.mean() < cfg["dense_min_view_cov"]:
+                # the placed photos barely reach this slot: no candidate can reach the 10% overlap anyway
+                return 1e9, dn.slot_rotation(G, sv.yaw0, sv.pitch0, 0.0), 0.0
             return dn.coarse_search(pyr, unplaced[ab[0]], G, free[ab[1]], PLAN, placed, Rs, f, gains,
                                     view=views[free[ab[1]]], coarse_step=cfg["dense_coarse_step"])
         with threadpool_limits(1, user_api="blas"):
@@ -313,7 +317,7 @@ CFG = dict(
     polish_sweeps=0, polish_all=False, polish_below_matches=500, polish_levels=(2, 1),
     supersample=2, feather_power=0.15, weight_kind="ivar", gain_weight=True, output_scale=0.93,
     threads=6, plan_anchors=3, hfov_pairs=30,
-    dense_coarse_step=2.0, place_refine_levels=(4,), dense_batch_margin=5.0,
+    dense_coarse_step=2.0, place_refine_levels=(4,), dense_batch_margin=5.0, dense_min_view_cov=0.05,
     budget_s=240.0, render_reserve_s=45.0, min_step_s=20.0,
 )
 
