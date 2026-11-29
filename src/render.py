@@ -28,6 +28,31 @@ def footprint_rows(R, f, H, margin_deg=2.0):
     return max(v0, 0), min(v1, H)
 
 
+def footprint_cols(R, f, W, margin_deg=2.0):
+    """Column intervals [(c0, c1), ...] of an ERP of width W touched by a photo with rotation R.
+    The whole width if the photo contains a pole."""
+    if _contains_dir(R, f, np.array([0, 1.0, 0])) or _contains_dir(R, f, np.array([0, -1.0, 0])):
+        return [(0, W)]
+    xs = np.linspace(0, W_IMG - 1, 40); ys = np.linspace(0, H_IMG - 1, 30)
+    gx, gy = np.meshgrid(xs, ys)
+    d = pix_to_bearing(np.stack([gx.ravel(), gy.ravel()], 1), f) @ R.T
+    lon = np.degrees(np.arctan2(d[:, 0], d[:, 2]))
+    # smallest arc containing all longitudes: centre on the optical axis
+    c = np.degrees(np.arctan2(R[0, 2], R[2, 2]))
+    rel = (lon - c + 180.0) % 360.0 - 180.0
+    lo, hi = c + rel.min() - margin_deg, c + rel.max() + margin_deg
+    if hi - lo >= 359.0:
+        return [(0, W)]
+    to_col = lambda a: (a / 360.0 + 0.5) * W
+    a0, a1 = to_col(lo), to_col(hi)
+    out = []
+    for off in (-W, 0, W):                     # split at the wrap
+        b0, b1 = max(int(np.floor(a0 + off)), 0), min(int(np.ceil(a1 + off)), W)
+        if b1 > b0:
+            out.append((b0, b1))
+    return out
+
+
 def _contains_dir(R, f, d):
     c = R.T @ d
     if c[2] <= 1e-6:
@@ -176,6 +201,7 @@ def render_erp(lins, clips, Rs, f, gains, idx=None, W=2048, ss=3, power=1.0, kin
     Wb, Hb = W * ss, H * ss
     imgs = {i: lins[i] / gains[i][None, None, :].astype(np.float32) for i in idx}
     rows = {i: footprint_rows(Rs[i], f, Hb) for i in idx}
+    colsets = {i: footprint_cols(Rs[i], f, Wb) for i in idx}
     num_f = np.zeros((H, W, 3), np.float32); den_f = np.zeros((H, W, 3), np.float32)
     lb_f = np.zeros((H, W, 3), np.float32); cov_f = np.zeros((H, W), np.float32)
     lon = ((np.arange(Wb) + 0.5) / Wb - 0.5) * 2 * np.pi
@@ -185,35 +211,33 @@ def render_erp(lins, clips, Rs, f, gains, idx=None, W=2048, ss=3, power=1.0, kin
         v0, v1 = r0 * ss, r1 * ss
         lat = (0.5 - (np.arange(v0, v1) + 0.5) / Hb) * np.pi
         cla, sla = np.cos(lat).astype(np.float32)[:, None], np.sin(lat).astype(np.float32)[:, None]
-        d = np.stack([cla * sl[None], np.broadcast_to(sla, (v1 - v0, Wb)), cla * cl[None]], -1).reshape(-1, 3)
         num = np.zeros((v1 - v0, Wb, 3), np.float32); den = np.zeros((v1 - v0, Wb, 3), np.float32)
         lb = np.zeros((v1 - v0, Wb, 3), np.float32); cov = np.zeros((v1 - v0, Wb), np.float32)
         for i in idx:
             if rows[i][1] <= v0 or rows[i][0] >= v1:
                 continue
-            c = d @ Rs[i].astype(np.float32)
-            z = c[:, 2]
-            ok = z > 0.05
-            zs = np.where(ok, z, 1.0)
-            x = (f * c[:, 0] / zs + CX).astype(np.float32).reshape(v1 - v0, Wb)
-            y = (-f * c[:, 1] / zs + CY).astype(np.float32).reshape(v1 - v0, Wb)
-            inside = ok.reshape(v1 - v0, Wb) & (x >= 0) & (x <= W_IMG - 1) & (y >= 0) & (y <= H_IMG - 1)
-            if not inside.any():
-                continue
-            cols = np.where(inside.any(0))[0]
-            # restrict to the touched column range unless the footprint wraps around
-            c0, c1 = (cols[0], cols[-1] + 1) if (cols[-1] - cols[0] + 1) < 0.9 * Wb else (0, Wb)
-            xs_, ys_, ins = x[:, c0:c1], y[:, c0:c1], inside[:, c0:c1]
-            col = cv2.remap(imgs[i], xs_, ys_, interp, borderMode=cv2.BORDER_REFLECT)
-            cm = cv2.remap(clips[i], xs_, ys_, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
-            w = np.maximum(weight_map(xs_, ys_, kind, power, f), 1e-4) * ins
-            if gain_weight:                      # noise of a corrected photo is ~ 1/gain
-                w = w * float(np.mean(gains[i])) ** 2
-            wv = w[..., None] * (cm < 0.01)
-            num[:, c0:c1] += col * wv; den[:, c0:c1] += wv
-            clipped = (cm > 0.5) & ins[..., None]
-            lb[:, c0:c1] = np.maximum(lb[:, c0:c1], np.where(clipped, col, 0))
-            cov[:, c0:c1] += ins
+            for (c0, c1) in colsets[i]:
+                nc = c1 - c0
+                d = np.stack([cla * sl[None, c0:c1], np.broadcast_to(sla, (v1 - v0, nc)), cla * cl[None, c0:c1]], -1).reshape(-1, 3)
+                c = d @ Rs[i].astype(np.float32)
+                z = c[:, 2]
+                ok = z > 0.05
+                zs = np.where(ok, z, 1.0)
+                xs_ = (f * c[:, 0] / zs + CX).astype(np.float32).reshape(v1 - v0, nc)
+                ys_ = (-f * c[:, 1] / zs + CY).astype(np.float32).reshape(v1 - v0, nc)
+                ins = ok.reshape(v1 - v0, nc) & (xs_ >= 0) & (xs_ <= W_IMG - 1) & (ys_ >= 0) & (ys_ <= H_IMG - 1)
+                if not ins.any():
+                    continue
+                col = cv2.remap(imgs[i], xs_, ys_, interp, borderMode=cv2.BORDER_REFLECT)
+                cm = cv2.remap(clips[i], xs_, ys_, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+                w = np.maximum(weight_map(xs_, ys_, kind, power, f), 1e-4) * ins
+                if gain_weight:                      # noise of a corrected photo is ~ 1/gain
+                    w = w * float(np.mean(gains[i])) ** 2
+                wv = w[..., None] * (cm < 0.01)
+                num[:, c0:c1] += col * wv; den[:, c0:c1] += wv
+                clipped = (cm > 0.5) & ins[..., None]
+                lb[:, c0:c1] = np.maximum(lb[:, c0:c1], np.where(clipped, col, 0))
+                cov[:, c0:c1] += ins
         shp = (r1 - r0, ss, W, ss)
         num_f[r0:r1] = num.reshape(shp + (3,)).sum((1, 3)); den_f[r0:r1] = den.reshape(shp + (3,)).sum((1, 3))
         lb_f[r0:r1] = lb.reshape(shp + (3,)).max((1, 3)); cov_f[r0:r1] = cov.reshape(shp).sum((1, 3))

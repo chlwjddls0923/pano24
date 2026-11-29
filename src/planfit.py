@@ -33,40 +33,38 @@ def slot_distance(Rp):
     return D
 
 
-def fit_plan(R_est, idx, cap=12.0):
+def fit_plan(R_est, idx, cap=12.0, G0=None):
     """R_est: (n,3,3); idx: indices of images that have a pose.
-    Returns G (plan <- est frame), dict image->slot, per-image distance (deg)."""
+    Returns G (plan <- est frame), dict image->slot, per-image distance (deg).
+    G0: a previous solution; only that start is refined instead of trying every (photo, slot) start."""
     idx = list(idx)
     Rs = R_est[idx]
     best = None
-    for a in range(len(idx)):
-        for s in range(24):
-            if POLE[s]:
-                continue
-            G = R_NOM[s] @ Rs[a].T
-            for _ in range(6):
-                Rp = np.einsum("ij,mjk->mik", G, Rs)
-                D = slot_distance(Rp)
-                C = np.minimum(D, cap) ** 2
-                r, c = linear_sum_assignment(C)
-                cost = C[r, c].sum()
-                M = np.zeros((3, 3))
-                for ri, ci in zip(r, c):
-                    if POLE[ci]:
-                        continue
-                    if D[ri, ci] < cap:
-                        M += R_NOM[ci] @ Rs[ri].T
-                if np.abs(M).sum() == 0:
-                    break
-                G_new = proj_so3(M)
-                if rot_angle_deg(G_new @ G.T) < 1e-4:
-                    G = G_new; break
-                G = G_new
+    starts = [G0] if G0 is not None else [R_NOM[s] @ Rs[a].T for a in range(len(idx)) for s in range(24) if not POLE[s]]
+    for G in starts:
+        for _ in range(6):
             Rp = np.einsum("ij,mjk->mik", G, Rs)
             D = slot_distance(Rp)
             C = np.minimum(D, cap) ** 2
             r, c = linear_sum_assignment(C)
             cost = C[r, c].sum()
-            if best is None or cost < best[0] - 1e-9:
-                best = (cost, G, dict(zip([idx[k] for k in r], c)), {idx[k]: D[k, cc] for k, cc in zip(r, c)})
+            M = np.zeros((3, 3))
+            for ri, ci in zip(r, c):
+                if POLE[ci]:
+                    continue
+                if D[ri, ci] < cap:
+                    M += R_NOM[ci] @ Rs[ri].T
+            if np.abs(M).sum() == 0:
+                break
+            G_new = proj_so3(M)
+            if rot_angle_deg(G_new @ G.T) < 1e-4:
+                G = G_new; break
+            G = G_new
+        Rp = np.einsum("ij,mjk->mik", G, Rs)
+        D = slot_distance(Rp)
+        C = np.minimum(D, cap) ** 2
+        r, c = linear_sum_assignment(C)
+        cost = C[r, c].sum()
+        if best is None or cost < best[0] - 1e-9:
+            best = (cost, G, dict(zip([idx[k] for k in r], c)), {idx[k]: D[k, cc] for k, cc in zip(r, c)})
     return best[1], best[2], best[3], best[0]

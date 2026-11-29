@@ -188,7 +188,7 @@ def run(images_dir, out_path, cfg, dump=None):
             n_match[o[0]] += len(o[2]); n_match[o[1]] += len(o[2])
         log(f"guided matching round {rnd + 1}: {len(e)} matches, rms {np.sqrt((e ** 2).mean()):.2f} px, hfov {f_to_hfov(f):.3f}")
     if cfg["guided"]:
-        G, assign, dist, _ = fit_plan(Rs, placed)
+        G, assign, dist, _ = fit_plan(Rs, placed, G0=G)
 
     # --- photos without usable features: direct alignment in the free slots
     pyr = dn.Pyramid(lins, sats)
@@ -252,7 +252,7 @@ def run(images_dir, out_path, cfg, dump=None):
                 log(f"polish sweep {sweep + 1}: {len(moved)} photos, mean move {np.mean(moved):.4f} deg, max {np.max(moved):.4f} deg")
 
     # --- final frame, gains, rendering
-    G, assign2, dist, _ = fit_plan(Rs, placed)
+    G, assign2, dist, _ = fit_plan(Rs, placed, G0=G)
     Rp = np.einsum("ij,njk->nik", G, Rs)
     gains = estimate_gains(lins, sats, Rp, f, idx=placed)
     log("gains estimated: min %.3f max %.3f" % (gains.min(), gains.max()))
