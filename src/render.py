@@ -210,6 +210,9 @@ def render_erp(lins, clips, Rs, f, gains, idx=None, W=2048, ss=3, power=1.0, kin
     colsets = {i: footprint_cols(Rs[i], f, Wb) for i in idx}
     num_f = np.zeros((H, W, 3), np.float32); den_f = np.zeros((H, W, 3), np.float32)
     lb_f = np.zeros((H, W, 3), np.float32); cov_f = np.zeros((H, W), np.float32)
+    # the blend weight only depends on the position inside the photo: tabulate it once, then sample it
+    gy, gx = np.mgrid[0:H_IMG, 0:W_IMG].astype(np.float32)
+    wtab = np.maximum(weight_map(gx, gy, kind, power, f), 0).astype(np.float32)
     lon = ((np.arange(Wb) + 0.5) / Wb - 0.5) * 2 * np.pi
     sl, cl = np.sin(lon).astype(np.float32), np.cos(lon).astype(np.float32)
     def do_strip(r0):                      # strips are independent -> one thread each
@@ -219,6 +222,7 @@ def render_erp(lins, clips, Rs, f, gains, idx=None, W=2048, ss=3, power=1.0, kin
         cla, sla = np.cos(lat).astype(np.float32)[:, None], np.sin(lat).astype(np.float32)[:, None]
         num = np.zeros((v1 - v0, Wb, 3), np.float32); den = np.zeros((v1 - v0, Wb, 3), np.float32)
         lb = np.zeros((v1 - v0, Wb, 3), np.float32); cov = np.zeros((v1 - v0, Wb), np.float32)
+        any_clip = False
         for i in idx:
             if rows[i][1] <= v0 or rows[i][0] >= v1:
                 continue
@@ -236,20 +240,27 @@ def render_erp(lins, clips, Rs, f, gains, idx=None, W=2048, ss=3, power=1.0, kin
                     continue
                 col = cv2.remap(imgs[i], xs_, ys_, interp, borderMode=cv2.BORDER_REFLECT)
                 cm = cv2.remap(clips[i], xs_, ys_, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
-                w = np.maximum(weight_map(xs_, ys_, kind, power, f), 1e-4) * ins
+                w = np.maximum(cv2.remap(wtab, xs_, ys_, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT), 1e-4) * ins
                 if gain_weight:                      # noise of a corrected photo is ~ 1/gain
                     w = w * float(np.mean(gains[i])) ** 2
                 wv = w[..., None] * (cm < 0.01)
                 num[:, c0:c1] += col * wv; den[:, c0:c1] += wv
                 clipped = (cm > 0.5) & ins[..., None]
-                lb[:, c0:c1] = np.maximum(lb[:, c0:c1], np.where(clipped, col, 0))
+                if clipped.any():
+                    any_clip = True
+                    lb[:, c0:c1] = np.maximum(lb[:, c0:c1], np.where(clipped, col, 0))
                 cov[:, c0:c1] += ins
         shp = (r1 - r0, ss, W, ss)
-        num_f[r0:r1] = num.reshape(shp + (3,)).sum((1, 3)); den_f[r0:r1] = den.reshape(shp + (3,)).sum((1, 3))
-        lb_f[r0:r1] = lb.reshape(shp + (3,)).max((1, 3)); cov_f[r0:r1] = cov.reshape(shp).sum((1, 3))
-    with threadpool_limits(1, user_api="blas"):
-        with ThreadPoolExecutor(max(1, threads)) as ex:
-            list(ex.map(do_strip, range(0, H, strip)))
+        box = lambda a: cv2.resize(a, (W, r1 - r0), interpolation=cv2.INTER_AREA) * float(ss * ss)   # ss x ss block sums
+        num_f[r0:r1] = box(num); den_f[r0:r1] = box(den); cov_f[r0:r1] = box(cov)
+        if any_clip:
+            lb_f[r0:r1] = lb.reshape(shp + (3,)).max((1, 3))
+    if threads <= 1:
+        list(map(do_strip, range(0, H, strip)))
+    else:
+        with threadpool_limits(1, user_api="blas"):
+            with ThreadPoolExecutor(threads) as ex:
+                list(ex.map(do_strip, range(0, H, strip)))
     known = den_f > 1e-5
     out = np.where(known, num_f / np.maximum(den_f, 1e-9), 0).astype(np.float32)
     n_fill = int((~known).sum())

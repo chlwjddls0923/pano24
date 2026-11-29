@@ -171,7 +171,8 @@ def run(images_dir, out_path, cfg, dump=None):
     names, imgs = load_images(images_dir)
     n = len(imgs)
     log(f"{n} photos loaded")
-    prep = [prep_photo(im) for im in imgs]
+    with ThreadPoolExecutor(cfg["threads"]) as ex:
+        prep = list(ex.map(prep_photo, imgs))
     lins = [p[0] for p in prep]; sats = [p[1] for p in prep]; clips = [p[2] for p in prep]
 
     feats, putative, pairs, f = feature_stage(imgs, cfg)
@@ -201,8 +202,8 @@ def run(images_dir, out_path, cfg, dump=None):
         G, assign, dist, _ = fit_plan(Rs, placed, G0=G)
 
     # --- photos without usable features: direct alignment in the free slots
-    pyr = dn.Pyramid(lins, sats)
     unplaced = [i for i in range(n) if i not in placed]
+    pyr = dn.Pyramid(lins, sats) if unplaced or cfg["polish_sweeps"] > 0 else None
     dense_placed = []
     while unplaced:
         if time_left() < cfg["min_step_s"]:
@@ -311,7 +312,7 @@ def run(images_dir, out_path, cfg, dump=None):
     erp = erp * cfg["output_scale"]
     out = np.clip(erp + 0.5, 0, 255).astype(np.uint8)
     assert out.shape == (1024, 2048, 3)
-    cv2.imwrite(out_path, out)
+    cv2.imwrite(out_path, out, [cv2.IMWRITE_PNG_COMPRESSION, 0])   # fastest write; pixels are the same
     log(f"wrote {out_path}  (photos used {len(placed)}/{n}, uncovered {st['uncovered_fraction'] * 100:.3f}%, filled {st['filled_fraction'] * 100:.2f}%, hfov {f_to_hfov(f):.3f} deg)")
 
 
