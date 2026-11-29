@@ -10,7 +10,9 @@ mkdir -p "$OUT"
   .venv/bin/python -c "import cv2,numpy,scipy,sys;print(sys.version.split()[0],cv2.__version__,numpy.__version__,scipy.__version__)"; } > "$OUT/env.txt" 2>&1
 cat "$OUT/env.txt"
 grep -q "pmode:0002" /var/lib/nvpmodel/status || echo "WARNING: 전원 모드가 MAXN_SUPER(2)가 아님. 공식 조건과 다른 측정" | tee -a "$OUT/env.txt"
-IDS=${@:-$(ls data/train/sets)}
+SETS=${SETS:-data/train/sets}
+export SETS
+IDS=${@:-$(ls $SETS)}
 # 측정 중 5초마다 온도·팬·전력 기록 (이 스크립트가 띄운 기록기만 끝날 때 멈춘다)
 bash jetson/temp.sh --header > "$OUT/thermal.csv"
 ( while true; do bash jetson/temp.sh >> "$OUT/thermal.csv"; sleep 5; done ) &
@@ -23,7 +25,7 @@ rows = []
 for s in ids:
     png = os.path.join(out, f"{s}.png")
     if os.path.exists(png): os.remove(png)
-    cmd = [".venv/bin/python", "src/stitch.py", "--images", f"data/train/sets/{s}/public/images", "--out", png]
+    cmd = [".venv/bin/python", "src/stitch.py", "--images", os.path.join(os.environ.get("SETS", "data/train/sets"), s, "public", "images"), "--out", png]
     t0 = time.perf_counter()
     with open(os.path.join(out, f"{s}.log"), "w") as log:
         try:
