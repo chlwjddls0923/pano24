@@ -12,6 +12,8 @@ def extract_sift(gray_u8, contrast=0.012, nmax=6000):
     kps, des = sift.detectAndCompute(gray_u8, None)
     if des is None or len(kps) == 0:
         return np.zeros((0, 2)), np.zeros((0, 128), np.float32)
+    order = np.argsort([-k.response for k in kps])          # strongest first (used for the first matching pass)
+    kps = [kps[k] for k in order]; des = des[order]
     xy = np.array([k.pt for k in kps], np.float64) - SIFT_BIAS
     des = des.astype(np.float32)
     des /= des.sum(1, keepdims=True) + 1e-7

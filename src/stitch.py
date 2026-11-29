@@ -61,7 +61,8 @@ def feature_stage(imgs, cfg):
     log("features per photo: min %d  median %d  max %d" % (min(len(f[0]) for f in feats), np.median([len(f[0]) for f in feats]), max(len(f[0]) for f in feats)))
     putative = {}
     for i, j in itertools.combinations(range(n), 2):
-        m = match_desc(feats[i][1], feats[j][1], ratio=cfg["ratio"])
+        k = cfg["match_nmax"]
+        m = match_desc(feats[i][1][:k], feats[j][1][:k], ratio=cfg["ratio"])
         if len(m) >= 6:
             putative[(i, j)] = (feats[i][0][m[:, 0]], feats[j][0][m[:, 1]])
     best = None
@@ -271,7 +272,7 @@ def run(images_dir, out_path, cfg, dump=None):
 
 
 CFG = dict(
-    sift_contrast=0.012, sift_nmax=4000, ratio=0.82,
+    sift_contrast=0.012, sift_nmax=4000, match_nmax=1000, ratio=0.82,
     hfov_grid=[72, 73, 74, 75, 76, 77], ransac_px=2.5, ransac_iters=400, min_inliers=8,
     min_tree_edge=12, tree_consistency_deg=4.0, max_slot_dist_deg=10.5,
     guided=[(3.0, 0.75), (1.5, 0.7)], huber_px=1.5,
