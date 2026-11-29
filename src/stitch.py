@@ -277,7 +277,7 @@ CFG = dict(
     min_tree_edge=12, tree_consistency_deg=4.0, max_slot_dist_deg=10.5,
     guided=[(3.0, 0.75), (1.5, 0.7)], huber_px=1.5,
     polish_sweeps=0, polish_all=False, polish_below_matches=500, polish_levels=(2, 1),
-    supersample=3, feather_power=0.15, weight_kind="ivar", gain_weight=True, output_scale=0.93,
+    supersample=2, feather_power=0.15, weight_kind="ivar", gain_weight=True, output_scale=0.93,
     dense_coarse_step=2.0,
     budget_s=240.0, render_reserve_s=45.0, min_step_s=20.0,
 )
