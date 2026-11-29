@@ -11,6 +11,11 @@ mkdir -p "$OUT"
 cat "$OUT/env.txt"
 grep -q "pmode:0002" /var/lib/nvpmodel/status || echo "WARNING: 전원 모드가 MAXN_SUPER(2)가 아님. 공식 조건과 다른 측정" | tee -a "$OUT/env.txt"
 IDS=${@:-$(ls data/train/sets)}
+# 측정 중 5초마다 온도·팬·전력 기록 (이 스크립트가 띄운 기록기만 끝날 때 멈춘다)
+bash jetson/temp.sh --header > "$OUT/thermal.csv"
+( while true; do bash jetson/temp.sh >> "$OUT/thermal.csv"; sleep 5; done ) &
+LOGGER=$!
+trap 'kill $LOGGER 2>/dev/null' EXIT
 .venv/bin/python - "$OUT" $IDS <<'P'
 import json, os, subprocess, sys, time
 out, ids = sys.argv[1], sys.argv[2:]
@@ -33,3 +38,11 @@ t = [r["seconds"] if r["status"] == "ok" else 300.0 for r in rows]
 json.dump({"limit_s": 300.0, "mean_seconds": round(sum(t) / len(t), 2), "sets": rows}, open(os.path.join(out, "summary.json"), "w"), indent=2)
 print(f"mean time {sum(t)/len(t):.1f} s")
 P
+kill $LOGGER 2>/dev/null
+python3 - "$OUT/thermal.csv" <<'T'
+import csv, sys
+r = list(csv.DictReader(open(sys.argv[1])))
+if r:
+    mx = lambda k: max(float(x[k]) for x in r if x[k] not in ("", "-1"))
+    print(f"thermal: samples {len(r)}  max cpu {mx('cpu_c'):.0f}C  gpu {mx('gpu_c'):.0f}C  tj {mx('tj_c'):.0f}C  fan pwm max {mx('fan_pwm'):.0f}  power max {mx('power_w'):.1f}W")
+T

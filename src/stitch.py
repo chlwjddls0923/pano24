@@ -21,6 +21,7 @@ import os
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from threadpoolctl import threadpool_limits
 
 import numpy as np
 import cv2
@@ -63,24 +64,26 @@ def feature_stage(imgs, cfg):
     log("features per photo: min %d  median %d  max %d" % (min(len(f[0]) for f in feats), np.median([len(f[0]) for f in feats]), max(len(f[0]) for f in feats)))
     k = cfg["match_nmax"]
     allpairs = list(itertools.combinations(range(n), 2))
-    ms = pool.map(lambda ij: match_desc(feats[ij[0]][1][:k], feats[ij[1]][1][:k], ratio=cfg["ratio"]), allpairs)
+    with threadpool_limits(1, user_api="blas"):        # one BLAS thread per worker, else they oversubscribe (Jetson)
+        ms = list(pool.map(lambda ij: match_desc(feats[ij[0]][1][:k], feats[ij[1]][1][:k], ratio=cfg["ratio"]), allpairs))
+    pool.shutdown()
     putative = {}
     for (i, j), m in zip(allpairs, ms):
         if len(m) >= 6:
             putative[(i, j)] = (feats[i][0][m[:, 0]], feats[j][0][m[:, 1]])
-    best = None
-    keys = list(putative)
-    for hf in cfg["hfov_grid"]:
-        f = hfov_to_f(hf); tot = 0; res = {}
-        rr = pool.map(lambda ij: ransac_rotation(pix_to_bearing(putative[ij][0], f), pix_to_bearing(putative[ij][1], f),
-                                                 cfg["ransac_px"] / f, iters=cfg["ransac_iters"]), keys)
-        for ij, (R, inl) in zip(keys, rr):
+    def verify(keys, f):
+        tot = 0; res = {}
+        for ij in keys:
+            R, inl = ransac_rotation(pix_to_bearing(putative[ij][0], f), pix_to_bearing(putative[ij][1], f),
+                                     cfg["ransac_px"] / f, iters=cfg["ransac_iters"])
             if inl.sum() >= cfg["min_inliers"]:
                 res[ij] = (R, inl); tot += int(inl.sum())
-        if best is None or tot > best[0]:
-            best = (tot, hf, res)
-    pool.shutdown()
-    tot, hf0, pairs = best
+        return tot, res
+    # coarse field of view from the pairs with the most putative matches, then all pairs at that value
+    keys = sorted(putative, key=lambda ij: -len(putative[ij][0]))
+    scores = [(verify(keys[:cfg["hfov_pairs"]], hfov_to_f(hf))[0], hf) for hf in cfg["hfov_grid"]]
+    hf0 = max(scores)[1]
+    tot, pairs = verify(keys, hfov_to_f(hf0))
     log(f"matching: {len(pairs)} verified pairs, {tot} inliers, coarse hfov {hf0}")
     return feats, putative, pairs, hfov_to_f(hf0)
 
@@ -284,7 +287,7 @@ CFG = dict(
     guided=[(3.0, 0.75), (1.5, 0.7)], huber_px=1.5,
     polish_sweeps=0, polish_all=False, polish_below_matches=500, polish_levels=(2, 1),
     supersample=2, feather_power=0.15, weight_kind="ivar", gain_weight=True, output_scale=0.93,
-    threads=6, plan_anchors=3,
+    threads=6, plan_anchors=3, hfov_pairs=30,
     dense_coarse_step=2.0, place_refine_levels=(4,),
     budget_s=240.0, render_reserve_s=45.0, min_step_s=20.0,
 )
