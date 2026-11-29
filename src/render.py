@@ -115,7 +115,7 @@ def prep_photo(img_u8):
     return lin, sat, clip
 
 
-def estimate_gains(lins, sats, Rs, f, idx=None, W=1024, lam=1e-3):
+def estimate_gains(lins, sats, Rs, f, idx=None, W=1024, lam=1e-3, threads=6):
     """Per-photo, per-channel gains from the overlap regions.  For every overlapping pair the ratio of the
     summed intensities gives log g_i - log g_j; all pairs are solved together by weighted least squares
     with the anchor 'mean log gain = 0' (same idea as lite360GS global_align_depth_scales_4walls).
@@ -125,7 +125,7 @@ def estimate_gains(lins, sats, Rs, f, idx=None, W=1024, lam=1e-3):
     H = W // 2
     layers = {}
     coslat = np.cos(np.radians(90 - (np.arange(H) + 0.5) * 180 / H)).astype(np.float32)[:, None]
-    for i in idx:
+    def layer(i):
         v0, v1 = footprint_rows(Rs[i], f, H)
         x, y, inside = project_rows(Rs[i], f, W, H, v0, v1)
         small = cv2.GaussianBlur(lins[i], (0, 0), 1.5)
@@ -134,7 +134,11 @@ def estimate_gains(lins, sats, Rs, f, idx=None, W=1024, lam=1e-3):
         dark = (lins[i].max(2) < 12).astype(np.uint8)
         b = cv2.remap(np.maximum(bad, dark).astype(np.float32), x, y, cv2.INTER_LINEAR)
         m = inside & (b < 0.01) & (x > 3) & (x < W_IMG - 4) & (y > 3) & (y < H_IMG - 4)
-        layers[i] = (v0, v1, col, m)
+        return (v0, v1, col, m)
+    dirs_cached(W, H)                           # fill the cache before the threads start
+    with threadpool_limits(1, user_api="blas"):
+        with ThreadPoolExecutor(threads) as ex:
+            layers = dict(zip(idx, ex.map(layer, idx)))
     A = []; rhs = [[], [], []]; wts = []
     for a in range(len(idx)):
         for b_ in range(a + 1, len(idx)):
