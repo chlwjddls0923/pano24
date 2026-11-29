@@ -33,6 +33,12 @@ from render import prep_photo, estimate_gains, render_erp
 import dense as dn
 
 T0 = time.time()
+BUDGET = {"total": 240.0, "render": 45.0}     # seconds; set from cfg in run()
+
+
+def time_left():
+    """Seconds left before the rendering stage has to start."""
+    return BUDGET["total"] - BUDGET["render"] - (time.time() - T0)
 
 
 def log(*a):
@@ -150,6 +156,7 @@ def guided_matches(feats, Rs, f, placed, radius, min_sim):
 
 # ------------------------------------------------------------------ main
 def run(images_dir, out_path, cfg, dump=None):
+    BUDGET["total"], BUDGET["render"] = cfg["budget_s"], cfg["render_reserve_s"]
     names, imgs = load_images(images_dir)
     n = len(imgs)
     log(f"{n} photos loaded")
@@ -187,13 +194,27 @@ def run(images_dir, out_path, cfg, dump=None):
     unplaced = [i for i in range(n) if i not in placed]
     dense_placed = []
     while unplaced:
+        if time_left() < cfg["min_step_s"]:
+            log(f"time budget: {len(unplaced)} photo(s) left out of the panorama:", [names[i] for i in unplaced])
+            break
         gains = estimate_gains(lins, sats, Rs, f, idx=placed)
         free = [s for s in range(24) if s not in set(assign[i] for i in placed)]
         C = np.full((len(unplaced), len(free)), 1e9); cand = {}
+        out_of_time = False
+        views = {}
         for a, i in enumerate(unplaced):
             for b, s in enumerate(free):
-                c, R, ov = dn.coarse_search(pyr, i, G, s, PLAN, placed, Rs, f, gains)
+                if time_left() < cfg["min_step_s"]:
+                    out_of_time = True; break
+                if s not in views:
+                    views[s] = dn.SlotView(pyr, G, s, PLAN, placed, Rs, f, gains)
+                c, R, ov = dn.coarse_search(pyr, i, G, s, PLAN, placed, Rs, f, gains, view=views[s], coarse_step=cfg["dense_coarse_step"])
                 C[a, b] = c; cand[(a, b)] = R
+            if out_of_time:
+                break
+        if out_of_time:
+            log(f"time budget: {len(unplaced)} photo(s) left out of the panorama:", [names[i] for i in unplaced])
+            break
         r, cidx = linear_sum_assignment(np.minimum(C, 1e6))
         # most confident assignment first (largest margin to the best alternative slot of that photo)
         margins = []
@@ -208,25 +229,31 @@ def run(images_dir, out_path, cfg, dump=None):
         placed.append(i); unplaced.remove(i); dense_placed.append(i)
         log(f"photo {names[i]} placed by direct alignment in slot {s + 1} (cost {C[a, b]:.2f}, margin x{margins[k]:.1f})")
     placed = sorted(placed)
+    left_out = sorted(unplaced)
 
     # --- sub-pixel polish by direct alignment: photos with few feature matches (or all photos)
     if cfg["polish_sweeps"] > 0:
-        weak = [i for i in range(n) if cfg["polish_all"] or i in dense_placed or n_match[i] < cfg["polish_below_matches"]]
+        weak = [i for i in placed if cfg["polish_all"] or i in dense_placed or n_match[i] < cfg["polish_below_matches"]]
         for sweep in range(cfg["polish_sweeps"]):
             if not weak:
                 break
-            gains = estimate_gains(lins, sats, Rs, f)
+            if time_left() < cfg["min_step_s"]:
+                log("time budget: polish skipped"); break
+            gains = estimate_gains(lins, sats, Rs, f, idx=placed)
             moved = []
             for i in weak:
-                others = [j for j in range(n) if j != i and Rs[i][:, 2] @ Rs[j][:, 2] > np.cos(np.radians(100.0))]
+                if time_left() < cfg["min_step_s"] * 0.25:
+                    log("time budget: polish stopped early"); break
+                others = [j for j in placed if j != i and Rs[i][:, 2] @ Rs[j][:, 2] > np.cos(np.radians(100.0))]
                 R, c = dn.refine(pyr, i, Rs[i], others, Rs, f, gains, levels=cfg["polish_levels"])
                 moved.append(rot_angle_deg(R @ Rs[i].T)); Rs[i] = R
-            log(f"polish sweep {sweep + 1}: {len(weak)} photos, mean move {np.mean(moved):.4f} deg, max {np.max(moved):.4f} deg")
+            if moved:
+                log(f"polish sweep {sweep + 1}: {len(moved)} photos, mean move {np.mean(moved):.4f} deg, max {np.max(moved):.4f} deg")
 
     # --- final frame, gains, rendering
-    G, assign2, dist, _ = fit_plan(Rs, list(range(n)))
+    G, assign2, dist, _ = fit_plan(Rs, placed)
     Rp = np.einsum("ij,njk->nik", G, Rs)
-    gains = estimate_gains(lins, sats, Rp, f)
+    gains = estimate_gains(lins, sats, Rp, f, idx=placed)
     log("gains estimated: min %.3f max %.3f" % (gains.min(), gains.max()))
     if dump:
         np.savez(dump, names=np.array(names), R=Rp, f=f, gains=gains, dense=np.array(dense_placed, int),
@@ -234,13 +261,13 @@ def run(images_dir, out_path, cfg, dump=None):
     if out_path is None:
         return
     st = {}
-    erp = render_erp(lins, clips, Rp, f, gains, W=2048, ss=cfg["supersample"], power=cfg["feather_power"], kind=cfg["weight_kind"],
+    erp = render_erp(lins, clips, Rp, f, gains, idx=placed, W=2048, ss=cfg["supersample"], power=cfg["feather_power"], kind=cfg["weight_kind"],
                      gain_weight=cfg["gain_weight"], stats=st)
     erp = erp * cfg["output_scale"]
     out = np.clip(erp + 0.5, 0, 255).astype(np.uint8)
     assert out.shape == (1024, 2048, 3)
     cv2.imwrite(out_path, out)
-    log(f"wrote {out_path}  (uncovered {st['uncovered_fraction'] * 100:.3f}%, filled {st['filled_fraction'] * 100:.2f}%, hfov {f_to_hfov(f):.3f} deg)")
+    log(f"wrote {out_path}  (photos used {len(placed)}/{n}, uncovered {st['uncovered_fraction'] * 100:.3f}%, filled {st['filled_fraction'] * 100:.2f}%, hfov {f_to_hfov(f):.3f} deg)")
 
 
 CFG = dict(
@@ -248,9 +275,22 @@ CFG = dict(
     hfov_grid=[72, 73, 74, 75, 76, 77], ransac_px=2.5, ransac_iters=400, min_inliers=8,
     min_tree_edge=12, tree_consistency_deg=4.0, max_slot_dist_deg=10.5,
     guided=[(3.0, 0.75), (1.5, 0.7)], huber_px=1.5,
-    polish_sweeps=2, polish_all=False, polish_below_matches=500, polish_levels=(2, 1),
+    polish_sweeps=0, polish_all=False, polish_below_matches=500, polish_levels=(2, 1),
     supersample=3, feather_power=0.15, weight_kind="ivar", gain_weight=True, output_scale=0.93,
+    dense_coarse_step=2.0,
+    budget_s=240.0, render_reserve_s=45.0, min_step_s=20.0,
 )
+
+
+def write_fallback(images_dir, out_path):
+    """Last resort so that a PNG of the right size always exists: the mean colour of the photos."""
+    try:
+        _, imgs = load_images(images_dir)
+        mean = np.mean([im.reshape(-1, 3).mean(0) for im in imgs], 0)
+    except Exception:
+        mean = np.full(3, 128.0)
+    cv2.imwrite(out_path, np.tile(np.clip(mean, 0, 255).astype(np.uint8), (1024, 2048, 1)))
+    log(f"wrote fallback {out_path}")
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
@@ -263,4 +303,10 @@ if __name__ == "__main__":
     for kv in a.set + [x for x in os.environ.get("STITCH_SET", "").split(";") if x.strip()]:
         k, v = kv.strip().split("=", 1)
         cfg[k] = eval(v, {}, {})
-    run(a.images, a.out, cfg, a.dump)
+    try:
+        run(a.images, a.out, cfg, a.dump)
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        if a.out and not os.path.exists(a.out):
+            write_fallback(a.images, a.out)

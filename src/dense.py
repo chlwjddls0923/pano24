@@ -139,27 +139,61 @@ def make_virtual_view(G, slot_yaw, slot_pitch, f, s, margin_deg=8.0):
     return Rv, fv, w, h
 
 
-def coarse_search(pyr, i, G, slot, plan, placed, Rs, f, gains, s=8, step=1.0, span=6.0, T=20.0):
-    """Exhaustive search over the hand-jitter range of a slot.  Returns (cost, R, overlap)."""
-    yaw0, pitch0 = plan[slot]
-    Rv, fv, w, h = make_virtual_view(G, yaw0, pitch0, f, s)
-    V, cov = reference_view(pyr, s, Rv, fv, w, h, placed, Rs, f, gains)
-    tgt = Target(pyr, i, s, f)
-    grid = np.arange(-span, span + 1e-6, step)
-    cands = []
-    if abs(pitch0) == 90:
-        for yaw in np.arange(0, 360, 2.0):
-            for a in np.arange(-span, span + 1e-6, 2.0):
-                for b in np.arange(-span, span + 1e-6, 2.0):
-                    cands.append(slot_rotation(G, 0.0, pitch0, 0.0) @ expm(np.radians([a, b, 0.0])) @ rot_z(np.radians(yaw)))
+def _pole_cands(G, pitch0, yaws, tilts_a, tilts_b):
+    base = slot_rotation(G, 0.0, pitch0, 0.0)
+    return np.array([base @ expm(np.radians([a, b, 0.0])) @ rot_z(np.radians(y))
+                     for y in yaws for a in tilts_a for b in tilts_b])
+
+
+def _slot_cands(G, yaw0, pitch0, dys, dps, drs):
+    return np.array([slot_rotation(G, yaw0 + dy, pitch0 + dp, dr) for dy in dys for dp in dps for dr in drs])
+
+
+class SlotView:
+    """Reference view of the placed photos around one slot (shared by all candidate photos)."""
+    def __init__(self, pyr, G, slot, plan, placed, Rs, f, gains, s=8):
+        self.yaw0, self.pitch0 = plan[slot]
+        self.Rv, self.fv, w, h = make_virtual_view(G, self.yaw0, self.pitch0, f, s)
+        self.V, self.cov = reference_view(pyr, s, self.Rv, self.fv, w, h, placed, Rs, f, gains)
+        self.G, self.s = G, s
+        self.pole = abs(self.pitch0) == 90
+
+
+def coarse_search(pyr, i, G, slot, plan, placed, Rs, f, gains, s=8, step=1.0, span=6.0, T=20.0,
+                  view=None, coarse_step=None, topk=8):
+    """Search over the hand-jitter range of a slot.  Returns (cost, R, overlap).
+    coarse_step=None: exhaustive grid at `step` (original).  Otherwise a grid at coarse_step followed by a
+    local grid at `step` around the best candidate."""
+    sv = view or SlotView(pyr, G, slot, plan, placed, Rs, f, gains, s)
+    tgt = Target(pyr, i, sv.s, f)
+    ev = lambda C: eval_candidates(tgt, C, sv.V, sv.cov, sv.Rv, sv.fv, T=T)
+    rng = lambda st: np.arange(-span, span + 1e-6, st)
+    if sv.pole:
+        if coarse_step is None:
+            cands = _pole_cands(G, sv.pitch0, np.arange(0, 360, 2.0), rng(2.0), rng(2.0))
+        else:
+            cands = _pole_cands(G, sv.pitch0, np.arange(0, 360, 2 * coarse_step), rng(2 * coarse_step), rng(2 * coarse_step))
     else:
-        for dy in grid:
-            for dp in grid:
-                for dr in grid:
-                    cands.append(slot_rotation(G, yaw0 + dy, pitch0 + dp, dr))
-    cands = np.array(cands)
-    costs, ov = eval_candidates(tgt, cands, V, cov, Rv, fv, T=T)
+        cands = _slot_cands(G, sv.yaw0, sv.pitch0, *(rng(step if coarse_step is None else coarse_step),) * 3)
+    costs, ov = ev(cands)
     k = int(np.argmin(costs))
+    if coarse_step is not None and costs[k] < 1e8:
+        # local grids around the `topk` best coarse candidates (in their own frames)
+        if sv.pole:
+            loc = np.arange(-coarse_step, coarse_step + 1e-6, 2.0)
+            loc_y = np.arange(-2 * coarse_step, 2 * coarse_step + 1e-6, 2.0)
+            local = [rot_z(np.radians(dy)) @ expm(np.radians([a, b, 0.0])) for dy in loc_y for a in loc for b in loc]
+        else:
+            loc = np.arange(-coarse_step, coarse_step + 1e-6, step)
+            local = [expm(np.radians([a, b, c])) for a in loc for b in loc for c in loc]
+        local = np.array(local)
+        best = np.argsort(costs)[:topk]
+        best = best[costs[best] < 1e8]
+        fine = np.concatenate([np.einsum("ij,ljk->lik", cands[b], local) for b in best])
+        c2, ov2 = ev(fine)
+        k2 = int(np.argmin(c2))
+        if c2[k2] < costs[k]:
+            return float(c2[k2]), fine[k2], float(ov2[k2])
     return float(costs[k]), cands[k], float(ov[k])
 
 
