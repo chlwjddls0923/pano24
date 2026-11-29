@@ -20,6 +20,7 @@ import itertools
 import os
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import cv2
@@ -57,23 +58,28 @@ def load_images(images_dir):
 # ------------------------------------------------------------------ feature stage
 def feature_stage(imgs, cfg):
     n = len(imgs)
-    feats = [extract_sift(cv2.cvtColor(im, cv2.COLOR_BGR2GRAY), contrast=cfg["sift_contrast"], nmax=cfg["sift_nmax"]) for im in imgs]
+    pool = ThreadPoolExecutor(cfg["threads"])           # OpenCV and numpy BLAS release the GIL
+    feats = list(pool.map(lambda im: extract_sift(cv2.cvtColor(im, cv2.COLOR_BGR2GRAY), contrast=cfg["sift_contrast"], nmax=cfg["sift_nmax"]), imgs))
     log("features per photo: min %d  median %d  max %d" % (min(len(f[0]) for f in feats), np.median([len(f[0]) for f in feats]), max(len(f[0]) for f in feats)))
+    k = cfg["match_nmax"]
+    allpairs = list(itertools.combinations(range(n), 2))
+    ms = pool.map(lambda ij: match_desc(feats[ij[0]][1][:k], feats[ij[1]][1][:k], ratio=cfg["ratio"]), allpairs)
     putative = {}
-    for i, j in itertools.combinations(range(n), 2):
-        k = cfg["match_nmax"]
-        m = match_desc(feats[i][1][:k], feats[j][1][:k], ratio=cfg["ratio"])
+    for (i, j), m in zip(allpairs, ms):
         if len(m) >= 6:
             putative[(i, j)] = (feats[i][0][m[:, 0]], feats[j][0][m[:, 1]])
     best = None
+    keys = list(putative)
     for hf in cfg["hfov_grid"]:
         f = hfov_to_f(hf); tot = 0; res = {}
-        for (i, j), (p, q) in putative.items():
-            R, inl = ransac_rotation(pix_to_bearing(p, f), pix_to_bearing(q, f), cfg["ransac_px"] / f, iters=cfg["ransac_iters"])
+        rr = pool.map(lambda ij: ransac_rotation(pix_to_bearing(putative[ij][0], f), pix_to_bearing(putative[ij][1], f),
+                                                 cfg["ransac_px"] / f, iters=cfg["ransac_iters"]), keys)
+        for ij, (R, inl) in zip(keys, rr):
             if inl.sum() >= cfg["min_inliers"]:
-                res[(i, j)] = (R, inl); tot += int(inl.sum())
+                res[ij] = (R, inl); tot += int(inl.sum())
         if best is None or tot > best[0]:
             best = (tot, hf, res)
+    pool.shutdown()
     tot, hf0, pairs = best
     log(f"matching: {len(pairs)} verified pairs, {tot} inliers, coarse hfov {hf0}")
     return feats, putative, pairs, hfov_to_f(hf0)
@@ -168,12 +174,12 @@ def run(images_dir, out_path, cfg, dump=None):
     Rs, f, placed, root, good = global_poses(putative, pairs, f, n, cfg)
 
     # --- capture pattern
-    G, assign, dist, _ = fit_plan(Rs, placed)
+    G, assign, dist, _ = fit_plan(Rs, placed, max_anchors=cfg["plan_anchors"])
     bad = [i for i in placed if dist[i] > cfg["max_slot_dist_deg"]]
     if bad:
         log("photos inconsistent with the capture pattern, re-placing them:", bad)
         placed = [i for i in placed if i not in bad]
-        G, assign, dist, _ = fit_plan(Rs, placed)
+        G, assign, dist, _ = fit_plan(Rs, placed, max_anchors=cfg["plan_anchors"])
     log(f"capture pattern fitted: {len(placed)} photos, max deviation {max(dist.values()):.1f} deg")
 
     # --- guided matching + bundle adjustment
@@ -278,6 +284,7 @@ CFG = dict(
     guided=[(3.0, 0.75), (1.5, 0.7)], huber_px=1.5,
     polish_sweeps=0, polish_all=False, polish_below_matches=500, polish_levels=(2, 1),
     supersample=2, feather_power=0.15, weight_kind="ivar", gain_weight=True, output_scale=0.93,
+    threads=6, plan_anchors=3,
     dense_coarse_step=2.0, place_refine_levels=(4,),
     budget_s=240.0, render_reserve_s=45.0, min_step_s=20.0,
 )

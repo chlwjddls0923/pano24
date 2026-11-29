@@ -33,14 +33,16 @@ def slot_distance(Rp):
     return D
 
 
-def fit_plan(R_est, idx, cap=12.0, G0=None):
+def fit_plan(R_est, idx, cap=12.0, G0=None, max_anchors=None):
     """R_est: (n,3,3); idx: indices of images that have a pose.
     Returns G (plan <- est frame), dict image->slot, per-image distance (deg).
     G0: a previous solution; only that start is refined instead of trying every (photo, slot) start."""
     idx = list(idx)
     Rs = R_est[idx]
     best = None
-    starts = [G0] if G0 is not None else [R_NOM[s] @ Rs[a].T for a in range(len(idx)) for s in range(24) if not POLE[s]]
+    # any correctly posed photo, tried in every non-pole slot, yields the right frame; a few anchors suffice
+    anchors = range(len(idx)) if max_anchors is None else np.linspace(0, len(idx) - 1, min(max_anchors, len(idx))).astype(int)
+    starts = [G0] if G0 is not None else [R_NOM[s] @ Rs[a].T for a in anchors for s in range(24) if not POLE[s]]
     for G in starts:
         for _ in range(6):
             Rp = np.einsum("ij,mjk->mik", G, Rs)
