@@ -33,3 +33,7 @@ Thumbs.db
 desktop.ini
 .vscode/
 .idea/
+
+# 압축 파일·결과 이미지 (제공 데이터 파생물, 외부 공개 금지)
+*.zip
+results/
