@@ -20,6 +20,7 @@ venv/
 *.onnx
 *.engine
 *.trt
+*.cubin
 *.ckpt
 *.safetensors
 data/

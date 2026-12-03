@@ -2,6 +2,7 @@
 # Jetson: 세트를 하나씩 순서대로 실행하고 시간을 잰다 (run_eval.py 와 같은 측정: 명령 시작~종료 wall clock).
 # guest 계정은 공용이라 run_eval.py(같은 사용자의 새 프로세스를 모두 종료)는 쓰지 않는다. 채점은 Mac에서.
 # usage: bash jetson/bench.sh OUTDIR [set ids...]
+#   다른 버전: ENTRY=src_fast/stitch.py (v1 CPU 병렬), ENTRY=src_fast/stitch_gpu.py GPU_PARTS=render (v2), ENTRY=src_fast/stitch_gpu.py (v3)
 set -e
 cd "$(dirname "$0")/.."
 OUT=${1:?OUTDIR}; shift || true
@@ -11,7 +12,7 @@ mkdir -p "$OUT"
 cat "$OUT/env.txt"
 grep -q "pmode:0002" /var/lib/nvpmodel/status || echo "WARNING: 전원 모드가 MAXN_SUPER(2)가 아님. 공식 조건과 다른 측정" | tee -a "$OUT/env.txt"
 SETS=${SETS:-data/train/sets}
-export SETS
+export SETS ENTRY=${ENTRY:-src/stitch.py}
 IDS=${@:-$(ls $SETS)}
 # 측정 중 5초마다 온도·팬·전력 기록 (이 스크립트가 띄운 기록기만 끝날 때 멈춘다)
 bash jetson/temp.sh --header > "$OUT/thermal.csv"
@@ -26,7 +27,7 @@ rows = []
 for s in ids:
     png = os.path.join(out, f"{s}.png")
     if os.path.exists(png): os.remove(png)
-    cmd = [os.environ.get("PY", ".venv/bin/python"), "src/stitch.py", "--images", os.path.join(os.environ.get("SETS", "data/train/sets"), s, "public", "images"), "--out", png]
+    cmd = [os.environ.get("PY", ".venv/bin/python"), os.environ["ENTRY"], "--images", os.path.join(os.environ.get("SETS", "data/train/sets"), s, "public", "images"), "--out", png]
     t0 = time.perf_counter()
     with open(os.path.join(out, f"{s}.log"), "w") as log:
         try:
