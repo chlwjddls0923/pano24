@@ -304,7 +304,7 @@ def fill_pushpull(val, wgt, thr=0.5, fill_only=False):
     return cur[:, pad:pad + W].astype(np.float32)
 
 
-def finish(num_f, den_f, lb_f, cov_f, stats=None, threads=6):
+def finish(num_f, den_f, lb_f, cov_f, stats=None, threads=6, pre=None):
     """Weighted sums -> image, and filling of the pixels where every photo is clipped.
     1) pixels where only some channels are clipped keep the colour of the surroundings: the channel ratio
        (smooth even where brightness is not) is filled and multiplied by a measured channel;
@@ -312,8 +312,12 @@ def finish(num_f, den_f, lb_f, cov_f, stats=None, threads=6):
        so no colour cast).  Both are kept above the lower bound given by the clipped photos.
     Same arithmetic as the original full-frame code, but the per-pixel steps only touch the pixels to fill
     and the independent fills run in threads."""
-    H, W = den_f.shape[:2]
-    known = np.empty((H, W, 3), bool); out = np.empty((H, W, 3), np.float32)
+    if pre is not None:                         # the GPU kernel has already done the division (same single-precision steps)
+        out, known = pre
+        H, W = out.shape[:2]
+    else:
+        H, W = den_f.shape[:2]
+        known = np.empty((H, W, 3), bool); out = np.empty((H, W, 3), np.float32)
 
     def div(r0):
         r1 = min(r0 + 128, H)
@@ -321,7 +325,8 @@ def finish(num_f, den_f, lb_f, cov_f, stats=None, threads=6):
         known[r0:r1] = k
         out[r0:r1] = np.where(k, num_f[r0:r1] / np.maximum(den_f[r0:r1], 1e-9), 0)
     with ThreadPoolExecutor(threads) as ex:
-        list(ex.map(div, range(0, H, 128)))
+        if pre is None:
+            list(ex.map(div, range(0, H, 128)))
         n_fill = known.size - int(np.count_nonzero(known))
         if n_fill:
             kc = list(ex.map(lambda c: np.ascontiguousarray(known[..., c]), range(3)))

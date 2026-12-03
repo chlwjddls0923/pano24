@@ -87,7 +87,15 @@ extern "C" __global__ void render_acc(
         }
     }
     size_t o = (size_t)oy * W + ox;
-    for (int ch = 0; ch < 3; ch++) { num[3 * o + ch] = an[ch]; den[3 * o + ch] = ad[ch]; lb[3 * o + ch] = al[ch]; }
+    // the colour itself (render.finish: num / max(den, 1e-9) where den > 1e-5, else 0) and the 'known' flags as bytes
+    // in the first bytes of den: one division pass less on the CPU and a quarter less to copy back
+    unsigned char* kn = (unsigned char*)den;
+    for (int ch = 0; ch < 3; ch++) {
+        bool k = ad[ch] > 1e-5f;
+        num[3 * o + ch] = k ? an[ch] / fmaxf(ad[ch], 1e-9f) : 0.f;
+        kn[3 * o + ch] = k ? 1 : 0;
+        lb[3 * o + ch] = al[ch];
+    }
     cov[o] = ac;
 }
 // ---------------------------------------------------------------- direct alignment (dense.eval_candidates)

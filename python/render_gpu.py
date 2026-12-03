@@ -247,8 +247,9 @@ class GPURender:
         _ck(cu.cuLaunchKernel(self.fn, (W + bx - 1) // bx, (H + by - 1) // by, 1, bx, by, 1, 0, self.stream, ctypes.addressof(ptrs), 0))
         _ck(cu.cuStreamSynchronize(self.stream))
         out = {}
-        for k, d, shp in (("num", d_num, (H, W, 3)), ("den", d_den, (H, W, 3)), ("cov", d_cov, (H, W)), ("lb", d_lb, (H, W, 3))):
-            a = np.empty(shp, np.float32)
+        for k, d, shp, dt in (("out", d_num, (H, W, 3), np.float32), ("known", d_den, (H, W, 3), np.uint8), ("cov", d_cov, (H, W), np.float32),
+                              ("lb", d_lb, (H, W, 3), np.float32)):
+            a = np.empty(shp, dt)
             _ck(cu.cuMemcpyDtoH(a.ctypes.data, d, a.nbytes)); out[k] = a
         for d in small + ([] if ready_made else [d_num, d_den, d_cov, d_lb]):
             cu.cuMemFree(d)
@@ -266,7 +267,7 @@ class GPURender:
             # CPU finishes the image.  At exit the same work is done by the system and the process waits for it.
             self.closed = True
             threading.Thread(target=self.shutdown, daemon=True).start()
-        return rd.finish(a["num"], a["den"], a["lb"], a["cov"], stats, max(threads, 1))
+        return rd.finish(None, None, a["lb"], a["cov"], stats, max(threads, 1), pre=(a["out"], a["known"].view(np.bool_)))
 
 
 if __name__ == "__main__":
