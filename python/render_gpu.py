@@ -237,10 +237,12 @@ class GPURender:
             d_num, d_den, d_cov, d_lb = self.d_out
         else:
             d_num = self._alloc(H * W * 12); d_den = self._alloc(H * W * 12); d_cov = self._alloc(H * W * 4); d_lb = self._alloc(H * W * 12)
+        # cos(half diagonal of a photo + 1 degree): outside this cone around its axis a photo cannot cover a pixel
+        zmin = float(np.cos(np.arctan(np.hypot(W_IMG - 1, H_IMG - 1) / 2.0 / float(f)) + np.radians(1.0)))
         import ctypes
         vals = [ctypes.c_uint64(int(self.d_img)), ctypes.c_uint64(int(self.d_clip)), ctypes.c_uint64(int(self.d_vig)),
                 ctypes.c_uint64(int(self.d_wtab))] + [ctypes.c_uint64(int(d)) for d in small] + \
-               [ctypes.c_int(m), ctypes.c_double(float(f)), ctypes.c_int(W), ctypes.c_int(ss)] + \
+               [ctypes.c_int(m), ctypes.c_double(float(f)), ctypes.c_int(W), ctypes.c_int(ss), ctypes.c_float(zmin)] + \
                [ctypes.c_uint64(int(d)) for d in (d_num, d_den, d_cov, d_lb)]
         ptrs = (ctypes.c_void_p * len(vals))(*[ctypes.addressof(v) for v in vals])
         bx, by = 32, 8
