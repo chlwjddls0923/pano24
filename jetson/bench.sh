@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 OUT=${1:?OUTDIR}; shift || true
 mkdir -p "$OUT"
 { date; echo "power: $(cat /var/lib/nvpmodel/status)"; head -1 /etc/nv_tegra_release; nproc; free -h | head -2
-  .venv/bin/python -c "import cv2,numpy,scipy,sys;print(sys.version.split()[0],cv2.__version__,numpy.__version__,scipy.__version__)"; } > "$OUT/env.txt" 2>&1
+  ${PY:=.venv/bin/python} -c "import cv2,numpy,scipy,sys;print(sys.version.split()[0],cv2.__version__,numpy.__version__,scipy.__version__)"; } > "$OUT/env.txt" 2>&1
 cat "$OUT/env.txt"
 grep -q "pmode:0002" /var/lib/nvpmodel/status || echo "WARNING: 전원 모드가 MAXN_SUPER(2)가 아님. 공식 조건과 다른 측정" | tee -a "$OUT/env.txt"
 SETS=${SETS:-data/train/sets}
@@ -18,14 +18,15 @@ bash jetson/temp.sh --header > "$OUT/thermal.csv"
 ( while true; do bash jetson/temp.sh >> "$OUT/thermal.csv"; sleep 5; done ) &
 LOGGER=$!
 trap 'kill $LOGGER 2>/dev/null' EXIT
-.venv/bin/python - "$OUT" $IDS <<'P'
+export PY
+$PY - "$OUT" $IDS <<'P'
 import json, os, subprocess, sys, time
 out, ids = sys.argv[1], sys.argv[2:]
 rows = []
 for s in ids:
     png = os.path.join(out, f"{s}.png")
     if os.path.exists(png): os.remove(png)
-    cmd = [".venv/bin/python", "src/stitch.py", "--images", os.path.join(os.environ.get("SETS", "data/train/sets"), s, "public", "images"), "--out", png]
+    cmd = [os.environ.get("PY", ".venv/bin/python"), "src/stitch.py", "--images", os.path.join(os.environ.get("SETS", "data/train/sets"), s, "public", "images"), "--out", png]
     t0 = time.perf_counter()
     with open(os.path.join(out, f"{s}.log"), "w") as log:
         try:
