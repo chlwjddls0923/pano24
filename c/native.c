@@ -732,3 +732,59 @@ void to_u8(const float *x, long n, double scale, uint8_t *o, int threads)
     if (q.chunk < 1) q.chunk = 1;
     parallel_for(u8_part, &q, (int)((n + q.chunk - 1) / q.chunk), threads);
 }
+
+/* ---------------------------------------------------------------- linear sum assignment (rows <= columns)
+ * The shortest augmenting path algorithm of scipy.optimize.linear_sum_assignment (Crouse 2016), step for step,
+ * including which of several equally good columns is taken: the result is scipy's result.  With it scipy does
+ * not have to be imported at all (about 0.3 s of import in the background, 1.5 s when its files are not cached).
+ * cost: nr x nc, row-major.  col4row[i] = column of row i.  Returns 0, or 1 if no assignment exists / no memory. */
+int lsap(int nr, int nc, const double *cost, int *col4row)
+{
+    if (nr > nc || nr < 0) return 1;
+    if (nr == 0) return 0;
+    double *u = (double *)calloc((size_t)nr, sizeof(double)), *v = (double *)calloc((size_t)nc, sizeof(double));
+    double *sp = (double *)malloc(sizeof(double) * (size_t)nc);
+    int *path = (int *)malloc(sizeof(int) * (size_t)nc), *row4col = (int *)malloc(sizeof(int) * (size_t)nc), *remaining = (int *)malloc(sizeof(int) * (size_t)nc);
+    char *SR = (char *)malloc((size_t)nr), *SC = (char *)malloc((size_t)nc);
+    int bad = !(u && v && sp && path && row4col && remaining && SR && SC);
+    if (!bad) {
+        for (int j = 0; j < nc; j++) { path[j] = -1; row4col[j] = -1; }
+        for (int i = 0; i < nr; i++) col4row[i] = -1;
+        for (int cur = 0; cur < nr && !bad; cur++) {
+            double minVal = 0;
+            int num_remaining = nc, sink = -1, i = cur;
+            for (int it = 0; it < nc; it++) remaining[it] = nc - it - 1;
+            memset(SR, 0, (size_t)nr); memset(SC, 0, (size_t)nc);
+            for (int j = 0; j < nc; j++) sp[j] = INFINITY;
+            while (sink == -1) {
+                int index = -1; double lowest = INFINITY;
+                SR[i] = 1;
+                for (int it = 0; it < num_remaining; it++) {
+                    int j = remaining[it];
+                    double r = minVal + cost[(size_t)i * nc + j] - u[i] - v[j];
+                    if (r < sp[j]) { path[j] = i; sp[j] = r; }
+                    if (sp[j] < lowest || (sp[j] == lowest && row4col[j] == -1)) { lowest = sp[j]; index = it; }
+                }
+                minVal = lowest;
+                if (minVal == INFINITY) { bad = 1; break; }
+                int j = remaining[index];
+                if (row4col[j] == -1) sink = j; else i = row4col[j];
+                SC[j] = 1;
+                remaining[index] = remaining[--num_remaining];
+            }
+            if (bad) break;
+            u[cur] += minVal;
+            for (int k = 0; k < nr; k++) if (SR[k] && k != cur) u[k] += minVal - sp[col4row[k]];
+            for (int j = 0; j < nc; j++) if (SC[j]) v[j] -= minVal - sp[j];
+            int j = sink;
+            for (;;) {
+                int k = path[j];
+                row4col[j] = k;
+                int t = col4row[k]; col4row[k] = j; j = t;
+                if (k == cur) break;
+            }
+        }
+    }
+    free(u); free(v); free(sp); free(path); free(row4col); free(remaining); free(SR); free(SC);
+    return bad;
+}

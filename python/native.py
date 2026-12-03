@@ -56,6 +56,7 @@ def _load():
         L.guided.argtypes = [P, P, I, P, P, I, P, P, I, I, P, D, D, D, D, D, D, D, P, P]
         L.match_pairs.argtypes = [P, P, P, P, P, I, D, D, P, P, P, I]; L.match_pairs.restype = I
         L.prep_photo.argtypes = [P, P, P, P, P, I]; L.prep_photo.restype = None
+        L.lsap.argtypes = [I, I, P, P]; L.lsap.restype = I
         L.to_u8.argtypes = [P, ctypes.c_long, D, P, I]; L.to_u8.restype = None
         L.pushpull_fill.argtypes = [P, P, I, I, D, P]; L.pushpull_fill.restype = I
         L.ratio_count.argtypes = [P, P, P, ctypes.c_long, D]; L.ratio_count.restype = ctypes.c_long
@@ -65,6 +66,30 @@ def _load():
         return L
     except Exception:
         return None
+
+
+def linear_sum_assignment(cost):
+    """scipy.optimize.linear_sum_assignment for a finite cost matrix: (row indices, column indices).  The C version
+    (native.c lsap) follows the same algorithm and tie rule; without the library scipy itself is used."""
+    import numpy as np
+    C = np.ascontiguousarray(cost, np.float64)
+    if LIB is None or C.ndim != 2 or not np.isfinite(C).all():
+        from scipy.optimize import linear_sum_assignment as f
+        return f(cost)
+    nr, nc = C.shape
+    if nr <= nc:
+        c4r = np.empty(nr, np.int32)
+        if LIB.lsap(nr, nc, ptr(C), ptr(c4r)):
+            from scipy.optimize import linear_sum_assignment as f
+            return f(cost)
+        return np.arange(nr), c4r.astype(np.intp)
+    Ct = np.ascontiguousarray(C.T)                      # more rows than columns: scipy solves the transposed problem
+    r4c = np.empty(nc, np.int32)
+    if LIB.lsap(nc, nr, ptr(Ct), ptr(r4c)):
+        from scipy.optimize import linear_sum_assignment as f
+        return f(cost)
+    order = np.argsort(r4c, kind="stable")
+    return r4c[order].astype(np.intp), order.astype(np.intp)
 
 
 if __name__ == "__main__" and "--build" in sys.argv:

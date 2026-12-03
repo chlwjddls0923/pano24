@@ -32,7 +32,7 @@ def fit_plan(R_est, idx, cap=12.0, G0=None, max_anchors=None, keep_starts=6):
     Returns G (plan <- est frame), dict image->slot, per-image distance (deg).
     G0: a previous solution; only that start is refined instead of trying every (photo, slot) start."""
     idx = list(idx)
-    from scipy.optimize import linear_sum_assignment   # imported in the background by stitch.py
+    from native import linear_sum_assignment           # scipy's algorithm in C (scipy itself without the library)
     Rs = R_est[idx]
     best = None
     # any correctly posed photo, tried in every non-pole slot, yields the right frame; a few anchors suffice

@@ -251,7 +251,6 @@ def pattern_search(fun_batch, c0, step, xtol, max_rounds=60, max_move=None):
 def refine(pyr, i, R0, src, Rs, f, gains, levels=(4, 2), T=20.0, stride={8: 1, 4: 1, 2: 1, 1: 2}, min_overlap=0.08, xtol_deg=0.003,
            method="powell", max_move=None, info=None, step_scale=0.12):
     """Local refinement of a rotation (coarse to fine) against the photos in `src`."""
-    from scipy.optimize import minimize       # imported in the background by stitch.py
     R = R0.copy()
     last = None
     for s in levels:
@@ -275,6 +274,7 @@ def refine(pyr, i, R0, src, Rs, f, gains, levels=(4, 2), T=20.0, stride={8: 1, 4
             px, cx = pattern_search(fb, c0, init_step, xtol_deg, max_move=max_move)
             R = R @ expm(np.radians(px)); last = float(cx)
             continue
+        from scipy.optimize import minimize
         res = minimize(fun, np.zeros(3), method="Powell",
                        options={"xtol": xtol_deg, "ftol": 1e-6, "maxfev": 400, "direc": np.eye(3) * init_step})
         if res.fun <= c0:

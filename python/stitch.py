@@ -30,8 +30,11 @@ from blas_threads import threadpool_limits      # before numpy: see blas_threads
 import numpy as np
 import cv2
 import threading
-# scipy.optimize / scipy.spatial take ~0.3 s to import and are first needed after feature matching: load them in the background
-threading.Thread(target=lambda: (__import__("scipy.optimize"), __import__("scipy.spatial")), daemon=True).start()
+import native as _native
+if _native.LIB is None:
+    # without the C library scipy is needed (assignment, k-d tree): ~0.3 s to import, first used after feature
+    # matching, so it is loaded in the background.  With the library nothing of scipy is used in a normal run.
+    threading.Thread(target=lambda: (__import__("scipy.optimize"), __import__("scipy.spatial")), daemon=True).start()
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from geom import *
@@ -405,7 +408,7 @@ def run(images_dir, out_path, cfg, dump=None):
         if out_of_time:
             log(f"time budget: {len(unplaced)} photo(s) left out of the panorama:", [names[i] for i in unplaced])
             break
-        from scipy.optimize import linear_sum_assignment
+        linear_sum_assignment = native.linear_sum_assignment    # scipy's algorithm in C (scipy itself without the library)
         r, cidx = linear_sum_assignment(np.minimum(C, 1e6))
         if cfg["dense_batch_margin"] and len(unplaced) > 1:
             # place every confident assignment of this round at once (finite cost, clear margin to the
