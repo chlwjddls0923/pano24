@@ -17,6 +17,45 @@ import sys
 import threading
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+CHILD_LIMIT_S = 90          # the slowest validation set needs about 10 s with the GPU
+
+
+def supervise():
+    """Fork before anything heavy is imported.  The child does the work and returns from here; the parent only
+    waits.  If the child crashes (a CUDA driver crash kills the process, no Python exception) or hangs, the
+    parent returns too and redoes the set on the CPU."""
+    import signal
+    try:
+        pid = os.fork()
+    except OSError:
+        return
+    if pid == 0:
+        try:                                    # 1 = no core dump even with a crash handler (writing it took minutes)
+            import resource
+            resource.setrlimit(resource.RLIMIT_CORE, (1, resource.getrlimit(resource.RLIMIT_CORE)[1]))
+        except Exception:
+            pass
+        return
+
+    def late(*_):
+        raise TimeoutError
+
+    signal.signal(signal.SIGALRM, late); signal.alarm(CHILD_LIMIT_S)
+    try:
+        status = os.waitpid(pid, 0)[1]
+        signal.alarm(0)
+        if status == 0:
+            os._exit(0)
+        why = f"status {status}"
+    except TimeoutError:
+        why = f"no result after {CHILD_LIMIT_S} s"
+        os.kill(pid, signal.SIGKILL)
+    print(f"GPU run failed ({why}): starting again on the CPU", flush=True)
+    os.environ["PANO_CPU_ONLY"] = "1"
+
+
+if __name__ == "__main__" and hasattr(os, "fork"):
+    supervise()
 sys.path.insert(0, HERE)
 import blas_threads       # noqa: E402,F401  first: decides the BLAS threads before numpy is imported
 import render_gpu as rg   # noqa: E402
@@ -96,7 +135,11 @@ if __name__ == "__main__":
     a = ap.parse_args()
     if a.gpu_parts is not None:
         configure(a.gpu_parts)
+    if os.environ.get("PANO_CPU_ONLY"):
+        configure("")
     cfg = stitch.parse_settings(dict(stitch.CFG), a.set + [x for x in os.environ.get("STITCH_SET", "").split(";") if x.strip()])
+    if os.environ.get("PANO_CPU_ONLY"):
+        cfg["budget_s"] = min(cfg["budget_s"], 180.0)       # part of the 300 s is already used
     stitch.main_guarded(lambda: stitch.run(a.images, a.out, cfg, a.dump), a.images, a.out)
     try:
         stitch.log(f"gpu: {stats()}")

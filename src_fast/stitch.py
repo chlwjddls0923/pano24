@@ -53,6 +53,9 @@ def log(*a):
     print("[%6.1fs]" % (time.time() - T0), *a, flush=True)
 
 
+JPEG_BYTES = {}                               # id(photo) -> file size
+
+
 def load_images(images_dir):
     names = sorted(n for n in os.listdir(images_dir) if n.lower().endswith((".jpg", ".jpeg", ".png")))
     with ThreadPoolExecutor(6) as ex:                   # JPEG decoding releases the GIL
@@ -66,6 +69,7 @@ def load_images(images_dir):
             log(f"photo {n_} is {im.shape[1]}x{im.shape[0]}: resized to {W_IMG}x{H_IMG}")
             im = cv2.resize(im, (W_IMG, H_IMG), interpolation=cv2.INTER_AREA)
         keep_n.append(n_); keep_i.append(im)
+        JPEG_BYTES[id(im)] = os.path.getsize(os.path.join(images_dir, n_))
     if not keep_i:
         raise ValueError(f"no readable photo in {images_dir}")
     return keep_n, keep_i
@@ -110,7 +114,10 @@ def feature_stage(imgs, cfg, after_match=None):
     pool = ThreadPoolExecutor(cfg["threads"])           # OpenCV and numpy BLAS release the GIL
     cv_threads = cv2.getNumThreads()
     cv2.setNumThreads(1)                                # one photo per core; OpenCV's own threads would only compete
-    feats = list(pool.map(lambda im: extract_sift(cv2.cvtColor(im, cv2.COLOR_BGR2GRAY), contrast=cfg["sift_contrast"], nmax=cfg["sift_nmax"]), imgs))
+    # most detailed photos first (JPEG size predicts the SIFT time), so that no core ends up alone with a slow one
+    order = sorted(range(n), key=lambda i: -JPEG_BYTES.get(id(imgs[i]), 0))
+    done = dict(zip(order, pool.map(lambda i: extract_sift(cv2.cvtColor(imgs[i], cv2.COLOR_BGR2GRAY), contrast=cfg["sift_contrast"], nmax=cfg["sift_nmax"]), order)))
+    feats = [done[i] for i in range(n)]
     cv2.setNumThreads(cv_threads)
     log("features per photo: min %d  median %d  max %d" % (min(len(f[0]) for f in feats), np.median([len(f[0]) for f in feats]), max(len(f[0]) for f in feats)))
     k = cfg["match_nmax"]; k1 = min(cfg["match_first"] or k, k)

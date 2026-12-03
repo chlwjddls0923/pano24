@@ -231,11 +231,28 @@ def build_cubin(out_path, arch):
         n = _ck(nvrtc.nvrtcGetCUBINSize(prog)); buf = b" " * n
         _ck(nvrtc.nvrtcGetCUBIN(prog, buf))
     try:
+        # checksum in front, written to a temporary file and renamed: the driver CRASHES the process on a damaged
+        # kernel, so a half-written file must never be loaded
+        import hashlib
         os.makedirs(os.path.dirname(out_path), exist_ok=True)
-        open(out_path, "wb").write(buf)
+        tmp = f"{out_path}.{os.getpid()}.tmp"
+        with open(tmp, "wb") as fh:
+            fh.write(hashlib.sha1(bytes(buf)).digest() + bytes(buf)); fh.flush(); os.fsync(fh.fileno())
+        os.replace(tmp, out_path)
     except OSError:
         pass                                    # read-only folder: use the kernel from memory, compile again next run
     return buf
+
+
+def load_cubin(path):
+    """The stored kernel, or None if it is missing or damaged (then it is compiled again)."""
+    import hashlib
+    try:
+        with open(path, "rb") as fh:
+            d = fh.read()
+    except OSError:
+        return None
+    return d[20:] if len(d) > 20 and hashlib.sha1(d[20:]).digest() == d[:20] else None
 
 
 class GPURender:
@@ -269,8 +286,8 @@ class GPURender:
             mn = _ck(cu.cuDeviceGetAttribute(cu.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev))
             t1 = time.time()
             import hashlib                     # the file name carries the kernel source: an old build is never reused
-            path = os.path.join(self.cubin_dir, f"pano_sm{mj}{mn}_{hashlib.sha1(_src().encode()).hexdigest()[:10]}.cubin")
-            data = open(path, "rb").read() if os.path.exists(path) else build_cubin(path, f"{mj}{mn}")
+            path = os.path.join(self.cubin_dir, f"pano_sm{mj}{mn}_{hashlib.sha1(_src().encode()).hexdigest()[:10]}_c.cubin")
+            data = load_cubin(path) or bytes(build_cubin(path, f"{mj}{mn}"))
             self.mod = _ck(cu.cuModuleLoadData(data))
             self.fn = _ck(cu.cuModuleGetFunction(self.mod, b"render_acc"))
             self.fn_eval = _ck(cu.cuModuleGetFunction(self.mod, b"eval_cands"))
