@@ -23,7 +23,8 @@ venv/
 *.cubin
 *.ckpt
 *.safetensors
-data/
+data/*
+!data/README.md
 datasets/
 outputs/
 runs/
@@ -42,3 +43,4 @@ results/
 # 작업 기록 문서 (로컬 전용)
 docs/
 weights/
+results/
