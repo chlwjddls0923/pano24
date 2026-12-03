@@ -1,3 +1,4 @@
+# mamba run -n pano python /home/team5/pano24_c/python/stitch_gpu.py --images /home/team5/pano24_c/data/t01 --out /home/team5/pano24_c/results/t01.png
 """python/stitch.py + GPU.  stitch.py 는 고치지 않고 함수만 바꾼다.
 
 GPU 로 돌릴 부분 (GPU_PARTS 환경 변수 또는 --gpu-parts, 기본 "render,dense")
