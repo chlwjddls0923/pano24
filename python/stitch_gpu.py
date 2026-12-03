@@ -173,6 +173,11 @@ def stats():
 
 
 if __name__ == "__main__":
+    if "--prefetch-list" in sys.argv:           # set-up, once per device: python python/stitch_gpu.py --prefetch-list
+        import cv2                              # noqa: F401  (everything a run loads, including the GPU driver)
+        GPU.start(); GPU.ready()
+        print(f"prefetch list: {write_prefetch_list()} files -> {PREFETCH_LIST}", flush=True)
+        os._exit(0)
     import argparse
     ap = argparse.ArgumentParser()
     ap.add_argument("--images", required=True)

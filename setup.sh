@@ -23,3 +23,4 @@ if [ "$(uname)" = Linux ]; then
   case "$R" in "gpu ok"*) echo "GPU 준비됨";; *) echo "GPU를 쓸 수 없어 CPU로 계산합니다(느림): $R";; esac
 fi
 echo "준비 끝. 실행: bash run.sh 사진폴더 결과.png"
+[ "$(uname)" = Linux ] && $PY python/stitch_gpu.py --prefetch-list > /dev/null 2>&1 || true   # 첫 실행 때 미리 읽을 라이브러리 목록
