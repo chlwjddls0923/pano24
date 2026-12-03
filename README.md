@@ -20,9 +20,24 @@ bash setup.sh
 **3. 실행: 둘 중 하나**
 
 ```bash
-bash run.sh                            # data/t01 ~ data/t10 에 사진을 넣고 한꺼번에 → results/t01.png ...
-bash run.sh 사진폴더 결과.png          # 한 세트만. 예: bash run.sh data/t01 t01.png
+bash run.sh                            # data/t01 ~ data/t10 의 사진 → results/t01.png ~ t10.png
+bash run.sh data/t01 results/t01.png   # 한 세트만
 ```
+
+이미 만든 conda/mamba 환경으로 한 세트를 바로 실행할 때 (수업용 Jetson의 팀 환경 `pano` 예시):
+
+```bash
+mamba run -n pano python python/stitch_gpu.py --images data/t01 --out results/t01.png
+```
+
+### 평가 제출용 명령
+
+```
+환경 이름: pano
+실행 명령: mamba run -n pano python /home/team5/pano24_c/python/stitch_gpu.py --images {images} --out {out}
+```
+
+`{images}`와 `{out}`은 그대로 둔다. 평가 도구(`run_eval.py`)가 세트마다 평가 사진 폴더와 결과 파일 경로로 바꿔 넣는다.
 
 - 사진 넣는 법: [data/README.md](data/README.md). 다른 경로는 `DATA=/경로/sets bash run.sh`.
 - 이미 만든 파이썬 환경을 쓸 때: `PY=/경로/python bash setup.sh`, `PY=/경로/python bash run.sh ...`
