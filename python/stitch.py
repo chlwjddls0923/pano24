@@ -477,8 +477,12 @@ def run(images_dir, out_path, cfg, dump=None):
     st = {}
     erp = render_erp(lins, clips, Rp, f, gains, idx=placed, W=2048, ss=cfg["supersample"], power=cfg["feather_power"], kind=cfg["weight_kind"], threads=cfg["threads"],
                      gain_weight=cfg["gain_weight"], stats=st)
-    erp = erp * cfg["output_scale"]
-    out = np.clip(erp + 0.5, 0, 255).astype(np.uint8)
+    if native.LIB is not None and erp.dtype == np.float32 and erp.flags.c_contiguous:
+        out = np.empty(erp.shape, np.uint8)             # the two lines below in one pass over the image
+        native.LIB.to_u8(ptr(erp), erp.size, float(cfg["output_scale"]), ptr(out), 4)
+    else:
+        erp = erp * cfg["output_scale"]
+        out = np.clip(erp + 0.5, 0, 255).astype(np.uint8)
     assert out.shape == (1024, 2048, 3)
     save_png(out_path, out, fast=cfg["fast_png"])
     log(f"wrote {out_path}  (photos used {len(placed)}/{n}, uncovered {st['uncovered_fraction'] * 100:.3f}%, filled {st['filled_fraction'] * 100:.2f}%, hfov {f_to_hfov(f):.3f} deg)")

@@ -709,3 +709,26 @@ int ratio_fill(const float *num, const float *den, const uint8_t *kn, const uint
     ratio_ctx q = {num, den, kn, kd, mask_thr};
     return pushpull_core(level1_ratio, &q, H, W, thr, out);
 }
+
+/* ---------------------------------------------------------------- final image: uint8(clip(x * scale + 0.5, 0, 255)) in one pass
+ * (the same single-precision steps as the numpy expression in stitch.run) */
+typedef struct { const float *x; uint8_t *o; float scale; long n, chunk; } u8_job;
+
+static void u8_part(void *ctx, int k)
+{
+    u8_job *q = (u8_job *)ctx;
+    long a = k * q->chunk, b = a + q->chunk < q->n ? a + q->chunk : q->n;
+    for (long i = a; i < b; i++) {
+        float v = q->x[i] * q->scale;
+        v = v + 0.5f;
+        v = v < 0.f ? 0.f : (v > 255.f ? 255.f : v);
+        q->o[i] = (uint8_t)v;
+    }
+}
+
+void to_u8(const float *x, long n, double scale, uint8_t *o, int threads)
+{
+    u8_job q = {x, o, (float)scale, n, (n + threads - 1) / (threads > 0 ? threads : 1)};
+    if (q.chunk < 1) q.chunk = 1;
+    parallel_for(u8_part, &q, (int)((n + q.chunk - 1) / q.chunk), threads);
+}
