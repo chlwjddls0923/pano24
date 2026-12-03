@@ -120,6 +120,13 @@ def feature_stage(imgs, cfg, after_match=None):
     # most detailed photos first (JPEG size predicts the SIFT time), so that no core ends up alone with a slow one
     order = sorted(range(n), key=lambda i: -JPEG_BYTES.get(id(imgs[i]), 0))
     done = dict(zip(order, pool.map(lambda i: extract_sift(cv2.cvtColor(imgs[i], cv2.COLOR_BGR2GRAY), contrast=cfg["sift_contrast"], nmax=cfg["sift_nmax"], scale=cfg["sift_scale"]), order)))
+    if cfg["sift_scale"] != 1.0 and cfg["sift_redo_below"] > 0:
+        # reduced photos lose fine features; photos that end up with few get the full-size extraction, so that the
+        # ones that are hard to place keep everything they had
+        few = [i for i in order if len(done[i][0]) < cfg["sift_redo_below"]]
+        if few:
+            done.update(zip(few, pool.map(lambda i: extract_sift(cv2.cvtColor(imgs[i], cv2.COLOR_BGR2GRAY), contrast=cfg["sift_contrast"], nmax=cfg["sift_nmax"]), few)))
+            log(f"features: {len(few)} photo(s) with few features extracted again at full size")
     feats = [done[i] for i in range(n)]
     cv2.setNumThreads(cv_threads)
     log("features per photo: min %d  median %d  max %d" % (min(len(f[0]) for f in feats), np.median([len(f[0]) for f in feats]), max(len(f[0]) for f in feats)))
@@ -496,7 +503,7 @@ CFG = dict(
     match_nmax=1000, match_first=500, match_redo_deg=75.0,
     # uint8 descriptors and one threaded C call for all pairs (False: float similarity matrices, as before)
     match_u8=True,
-    sift_scale=1.0,
+    sift_scale=1.0, sift_redo_below=0,
     prep_late=True,
     prep_threads=4,                 # background preparation of the photos for blending (while the poses are computed)
     hfov_grid=[72, 73, 74, 75, 76, 77], ransac_px=2.5, ransac_iters=400, min_inliers=8,
