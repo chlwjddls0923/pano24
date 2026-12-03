@@ -23,6 +23,47 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CHILD_LIMIT_S = 90          # the slowest validation set needs about 10 s with the GPU
 
 
+PREFETCH_LIST = os.path.join(os.path.dirname(HERE), "weights", "prefetch.txt")
+
+
+def prefetch():
+    """Asks the system to read the library files of a normal run (listed once by --prefetch-list, see the bottom of
+    this file) in one go.  When they are not in memory yet (first run after a restart), importing them page by
+    page from an SD card is slow; when they are, this costs a millisecond."""
+    if os.environ.get("PANO_PREFETCH", "1") == "0":
+        return
+    try:
+        with open(PREFETCH_LIST) as fh:
+            for path in fh.read().split("\n"):
+                if path:
+                    try:
+                        fd = os.open(path, os.O_RDONLY)
+                        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_WILLNEED)
+                        os.close(fd)
+                    except OSError:
+                        pass
+    except Exception:
+        pass
+
+
+def write_prefetch_list():
+    """The shared libraries this process has loaded, biggest first (run once per device after a normal run)."""
+    files = set()
+    for line in open("/proc/self/maps"):
+        p = line.split(None, 5)[-1].strip() if line.count("/") else ""
+        if p.startswith("/") and ".so" in p and os.path.isfile(p) and os.path.getsize(p) > (256 << 10):
+            files.add(p)
+    order = sorted(files, key=lambda p: -os.path.getsize(p))
+    small = set()                               # the Python modules themselves (compiled files), after the libraries
+    for m in list(sys.modules.values()):
+        for p in (getattr(m, "__cached__", None), getattr(m, "__file__", None)):
+            if p and os.path.isfile(p) and p not in files:
+                small.add(p)
+    with open(PREFETCH_LIST, "w") as fh:
+        fh.write("\n".join(order + sorted(small)) + "\n")
+    return len(order) + len(small)
+
+
 def supervise():
     """Fork before anything heavy is imported.  The child does the work and returns from here; the parent only
     waits.  If the child crashes (a CUDA driver crash kills the process, no Python exception) or hangs, the
@@ -39,6 +80,8 @@ def supervise():
         except Exception:
             pass
         return
+
+    prefetch()                                  # this process only waits: let it get the big library files off the disk
 
     def late(*_):
         raise TimeoutError
@@ -150,5 +193,10 @@ if __name__ == "__main__":
         stitch.log(f"gpu: {stats()}")
     except Exception:
         pass
+    if os.environ.get("PANO_WRITE_PREFETCH") == "1":           # set-up only: remember which library files a run loads
+        try:
+            stitch.log(f"prefetch list: {write_prefetch_list()} files")
+        except Exception as e:
+            stitch.log(f"prefetch list not written ({e!r})")
     sys.stdout.flush(); sys.stderr.flush()
     os._exit(0)                               # the PNG is written: skip interpreter and CUDA teardown
