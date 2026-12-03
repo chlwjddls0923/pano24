@@ -119,7 +119,11 @@ def feature_stage(imgs, cfg, after_match=None):
     cv2.setNumThreads(1)                                # one photo per core; OpenCV's own threads would only compete
     # most detailed photos first (JPEG size predicts the SIFT time), so that no core ends up alone with a slow one
     order = sorted(range(n), key=lambda i: -JPEG_BYTES.get(id(imgs[i]), 0))
-    done = dict(zip(order, pool.map(lambda i: extract_sift(cv2.cvtColor(imgs[i], cv2.COLOR_BGR2GRAY), contrast=cfg["sift_contrast"], nmax=cfg["sift_nmax"], scale=cfg["sift_scale"]), order)))
+    # sift_scale < 1: features from reduced photos (faster).  Photos with little texture (a small JPEG file) keep the
+    # full size: they are the ones that are hard to place, and they have few features to lose
+    full = cfg["sift_full_below_bytes"]
+    sc = lambda i: 1.0 if JPEG_BYTES.get(id(imgs[i]), 0) < full else cfg["sift_scale"]
+    done = dict(zip(order, pool.map(lambda i: extract_sift(cv2.cvtColor(imgs[i], cv2.COLOR_BGR2GRAY), contrast=cfg["sift_contrast"], nmax=cfg["sift_nmax"], scale=sc(i)), order)))
     if cfg["sift_scale"] != 1.0 and cfg["sift_redo_below"] > 0:
         # reduced photos lose fine features; photos that end up with few get the full-size extraction, so that the
         # ones that are hard to place keep everything they had
@@ -503,7 +507,7 @@ CFG = dict(
     match_nmax=1000, match_first=500, match_redo_deg=75.0,
     # uint8 descriptors and one threaded C call for all pairs (False: float similarity matrices, as before)
     match_u8=True,
-    sift_scale=1.0, sift_redo_below=0,
+    sift_scale=1.0, sift_redo_below=0, sift_full_below_bytes=0,
     prep_late=True,
     prep_threads=4,                 # background preparation of the photos for blending (while the poses are computed)
     hfov_grid=[72, 73, 74, 75, 76, 77], ransac_px=2.5, ransac_iters=400, min_inliers=8,
