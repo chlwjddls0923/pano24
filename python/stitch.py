@@ -311,9 +311,16 @@ def run(images_dir, out_path, cfg, dump=None):
                 h(imgs)
             except Exception as e:              # e.g. GPU set-up: the CPU path does not need it
                 log(f"hook failed ({e!r}), continuing")
+        if not cfg["prep_late"]:
+            start_prep()
+    def start_prep():
         prep_f.extend(prep_pool.submit(prep_all, im) for im in imgs)   # photo for blending + inputs of the gain estimate
         prep_pool.submit(dirs_cached, 1024, 512)
     feats, putative, pairs, f = feature_stage(imgs, cfg, after_match=after_match)
+    if cfg["prep_late"]:
+        # only now: during the verification and re-matching every core is busy, and this work would slow them down;
+        # the pose steps that follow run on one core
+        start_prep()
     Rs, f, placed, root, good = global_poses(putative, pairs, f, n, cfg)
     pyr_f = None
     if len(placed) < n:                         # some photos will need direct alignment: build its pyramid meanwhile
@@ -484,7 +491,8 @@ CFG = dict(
     match_nmax=1000, match_first=500, match_redo_deg=75.0,
     # uint8 descriptors and one threaded C call for all pairs (False: float similarity matrices, as before)
     match_u8=True,
-    prep_threads=3,                 # background preparation of the photos for blending (while the poses are computed)
+    prep_late=True,
+    prep_threads=4,                 # background preparation of the photos for blending (while the poses are computed)
     hfov_grid=[72, 73, 74, 75, 76, 77], ransac_px=2.5, ransac_iters=400, min_inliers=8,
     min_tree_edge=12, tree_consistency_deg=4.0, max_slot_dist_deg=10.5,
     guided=[(3.0, 0.75), (1.5, 0.7)], huber_px=1.5,

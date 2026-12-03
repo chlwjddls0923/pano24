@@ -45,6 +45,7 @@ def match_desc(d1, d2, ratio=0.82):
     return _ratio_test(nn12, best12, sec12, nn21, best21, sec21, ratio)
 
 
+_NO_MATCH = np.zeros((0, 2), np.int32)
 DESC_SCALE = 512         # uint8 descriptors: RootSIFT x 512 (its largest values are near 0.4)
 
 
@@ -68,7 +69,7 @@ def match_pairs(du8, pairs, kk, ratio=0.82, threads=6):
     if native.LIB.match_pairs(ptr(desc), ptr(off), ptr(cnt), ptr(pi), ptr(pj), len(pairs), float(ratio), float(DESC_SCALE) ** 2,
                               ptr(out_off), ptr(out), ptr(out_n), int(threads)):
         return None
-    return [out[o:o + k].astype(int) for o, k in zip(out_off, out_n)]
+    return [out[o:o + k] if k else _NO_MATCH for o, k in zip(out_off.tolist(), out_n.tolist())]
 
 
 def match_u8_reference(a, b, ratio=0.82):
