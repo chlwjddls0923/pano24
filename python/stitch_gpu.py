@@ -96,7 +96,9 @@ def supervise():
             pass
         return
 
-    prefetch()                                  # this process only waits: let it get the big library files off the disk
+    # this process only waits: let it get the library files and the photos off the disk.  In a thread, so that a slow
+    # disk can never make it late for the end of the worker process
+    threading.Thread(target=prefetch, daemon=True).start()
 
     def late(*_):
         raise TimeoutError

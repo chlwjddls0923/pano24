@@ -8,11 +8,12 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(os.path.dirname(HERE), "c", "native.c")
 D, I = ctypes.c_double, ctypes.c_int
+MACHINE = os.uname().machine if hasattr(os, "uname") else __import__("platform").machine()     # no os.uname on Windows
 
 
 def lib_path():
     h = hashlib.sha1(open(SRC, "rb").read()).hexdigest()[:10]
-    return os.path.join(os.path.dirname(HERE), "weights", "native", f"pano_{os.uname().machine}_{h}.so")
+    return os.path.join(os.path.dirname(HERE), "weights", "native", f"pano_{MACHINE}_{h}.so")
 
 
 def build():

@@ -23,12 +23,15 @@ _FP = {}
 def _footprint_rays(f):
     """Camera rays of a 40 x 30 grid over the photo (the same for every photo of a set: kept per focal length)."""
     f = float(f)
-    if f not in _FP:
+    rays = _FP.get(f)
+    if rays is None:                            # several threads may get here at once: each returns its own result
         xs = np.linspace(0, W_IMG - 1, 40); ys = np.linspace(0, H_IMG - 1, 30)
         gx, gy = np.meshgrid(xs, ys)
-        _FP.clear()
-        _FP[f] = pix_to_bearing(np.stack([gx.ravel(), gy.ravel()], 1), f)
-    return _FP[f]
+        rays = pix_to_bearing(np.stack([gx.ravel(), gy.ravel()], 1), f)
+        if len(_FP) > 16:
+            _FP.clear()
+        _FP[f] = rays
+    return rays
 
 
 def footprint_rows(R, f, H, margin_deg=2.0):
