@@ -5,6 +5,7 @@ from geom import *
 PLAN = capture_plan()
 R_NOM = np.array([pose_to_R(y, p) for (y, p) in PLAN])          # (24,3,3)
 POLE = np.array([abs(p) == 90 for (_, p) in PLAN])
+_NOM9 = R_NOM.reshape(24, 9).T.copy()
 
 
 def ypr_from_R(R):
@@ -19,16 +20,10 @@ def ypr_from_R(R):
 
 def slot_distance(Rp):
     """Rp: (m,3,3) rotations in the plan frame -> (m,24) distance in degrees to every slot."""
-    m = len(Rp)
-    D = np.zeros((m, 24))
-    for s in range(24):
-        if POLE[s]:
-            ax = Rp[:, 1, 2] * np.sign(PLAN[s][1])            # y component of optical axis
-            D[:, s] = np.degrees(np.arccos(np.clip(ax, -1, 1)))
-        else:
-            Rel = np.einsum("ji,mjk->mik", R_NOM[s], Rp)       # R_nom^T R
-            tr = np.clip((np.trace(Rel, axis1=1, axis2=2) - 1) / 2, -1, 1)
-            D[:, s] = np.degrees(np.arccos(tr))
+    tr = np.clip((Rp.reshape(-1, 9) @ _NOM9 - 1) / 2, -1, 1)                  # trace(R_nom^T R) for every photo and slot
+    D = np.degrees(np.arccos(tr))
+    for s in np.flatnonzero(POLE):                                          # poles: only the optical axis counts
+        D[:, s] = np.degrees(np.arccos(np.clip(Rp[:, 1, 2] * np.sign(PLAN[s][1]), -1, 1)))
     return D
 
 

@@ -38,6 +38,8 @@ from register import extract_sift, match_desc, ransac_rotation_batch, bundle_adj
 from planfit import fit_plan, slot_distance, level_by_verticals, PLAN, R_NOM, POLE
 from render import prep_photo, estimate_gains, render_erp, gain_inputs, weight_table, dirs_cached
 import dense as dn
+import native
+from native import ptr
 
 T0 = time.time()
 HOOKS = {"after_match": []}                   # called with the photos once matching is done (cores idle from then on)
@@ -207,8 +209,33 @@ def global_poses(putative, pairs, f, n, cfg):
     return Rarr, f, placed, root, good
 
 
+def guided_matches_native(feats, Rs, f, placed, radius, min_sim):
+    nx, ny = int(W_IMG / radius) + 2, int(H_IMG / radius) + 2
+    F = {}
+    for i in placed:
+        n = len(feats[i][0])
+        if n:
+            xy = np.ascontiguousarray(feats[i][0], np.float64); de = np.ascontiguousarray(feats[i][1], np.float32)
+            st = np.empty(nx * ny + 1, np.int32); it = np.empty(n, np.int32)
+            native.LIB.grid(ptr(xy), n, radius, nx, ny, ptr(st), ptr(it))
+            F[i] = (xy, de, n, st, it)
+    c95 = np.cos(np.radians(95.0)); obs = []
+    for i, j in itertools.combinations(placed, 2):
+        if i not in F or j not in F or Rs[i][:, 2] @ Rs[j][:, 2] < c95:
+            continue
+        xi, di, ni, _, _ = F[i]; xj, dj, nj, st, it = F[j]
+        M = np.ascontiguousarray(Rs[j].T @ Rs[i]); oi = np.empty(nj, np.int32); oj = np.empty(nj, np.int32)
+        m = native.LIB.guided(ptr(xi), ptr(di), ni, ptr(xj), ptr(dj), nj, ptr(st), ptr(it), nx, ny, ptr(M), f, CX, CY, W_IMG, H_IMG,
+                              radius, min_sim, ptr(oi), ptr(oj))
+        if m >= 4:
+            obs.append((i, j, xi[oi[:m]], xj[oj[:m]], 1.0))
+    return obs
+
+
 def guided_matches(feats, Rs, f, placed, radius, min_sim):
     """Re-match features of overlapping photos using the current geometry."""
+    if native.LIB is not None:
+        return guided_matches_native(feats, Rs, f, placed, radius, min_sim)
     from scipy.spatial import cKDTree
     trees = {i: cKDTree(feats[i][0]) for i in placed if len(feats[i][0])}
 

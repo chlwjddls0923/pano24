@@ -1,0 +1,50 @@
+"""Loads the compiled native.c (LIB is None without it: the numpy code is used).
+Build once per device:  python src_fast/native.py --build     PANO_NATIVE=0 switches it off."""
+import ctypes
+import hashlib
+import os
+import platform
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SRC = os.path.join(HERE, "native.c")
+D, I = ctypes.c_double, ctypes.c_int
+
+
+def lib_path():
+    h = hashlib.sha1(open(SRC, "rb").read()).hexdigest()[:10]
+    return os.path.join(os.path.dirname(HERE), "weights", "native", f"pano_{platform.machine()}_{h}.so")
+
+
+def build():
+    import subprocess
+    out = lib_path(); os.makedirs(os.path.dirname(out), exist_ok=True)
+    tmp = out + ".tmp"
+    subprocess.run([os.environ.get("CC", "cc"), "-O3", "-mcpu=native", "-fno-math-errno", "-fno-trapping-math", "-std=gnu11", "-shared", "-fPIC", SRC, "-o", tmp, "-lm"], check=True)
+    os.replace(tmp, out)
+    return out
+
+
+def ptr(a):
+    return ctypes.c_void_p(a.ctypes.data)
+
+
+def _load():
+    if os.environ.get("PANO_NATIVE", "1") == "0":
+        return None
+    try:
+        L = ctypes.CDLL(lib_path())
+        P = ctypes.c_void_p
+        L.best2.argtypes = [P, I, I] + [P] * 6; L.best2.restype = None
+        L.ransac.argtypes = [P, P, I, D, D, D, D, P, P, I, P, P]
+        L.ba.argtypes = [P] * 6 + [I, P, I, D, D, D, D, P, P, P]; L.ba.restype = D
+        L.grid.argtypes = [P, I, D, I, I, P, P]; L.grid.restype = None
+        L.guided.argtypes = [P, P, I, P, P, I, P, P, I, I, P, D, D, D, D, D, D, D, P, P]
+        return L
+    except Exception:
+        return None
+
+
+if __name__ == "__main__" and "--build" in sys.argv:
+    print("built", build())
+LIB = _load()

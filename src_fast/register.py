@@ -2,6 +2,8 @@
 import numpy as np
 import cv2
 from geom import *
+import native
+from native import ptr
 
 
 SIFT_BIAS = 0.25   # OpenCV SIFT reports keypoints 0.25 px too far right/down (2x up-sampled base image)
@@ -26,6 +28,12 @@ def match_desc(d1, d2, ratio=0.82):
     if len(d1) < 2 or len(d2) < 2:
         return np.zeros((0, 2), int)
     S = d1 @ d2.T                           # cosine similarity; dist^2 = 2 - 2 S
+    if native.LIB is not None:
+        n, m = S.shape; S = np.ascontiguousarray(S)
+        nn12 = np.empty(n, np.int32); best12 = np.empty(n, np.float32); sec12 = np.empty(n, np.float32)
+        nn21 = np.empty(m, np.int32); best21 = np.empty(m, np.float32); sec21 = np.empty(m, np.float32)
+        native.LIB.best2(ptr(S), n, m, ptr(nn12), ptr(best12), ptr(sec12), ptr(nn21), ptr(best21), ptr(sec21))
+        return _ratio_test(nn12, best12, sec12, nn21, best21, sec21, ratio)
     i1 = np.arange(len(d1))
     nn12 = S.argmax(1)
     best12 = S[i1, nn12]
@@ -34,6 +42,11 @@ def match_desc(d1, d2, ratio=0.82):
     nn21 = S.argmax(0)
     best21 = S[nn21, i2]
     S[nn21, i2] = -1; sec21 = S.max(0)
+    return _ratio_test(nn12, best12, sec12, nn21, best21, sec21, ratio)
+
+
+def _ratio_test(nn12, best12, sec12, nn21, best21, sec21, ratio):
+    i1 = np.arange(len(nn12))
     dist = lambda s: np.sqrt(np.maximum(2 - 2 * s, 1e-12))
     r12 = dist(best12) / dist(sec12)
     r21 = dist(best21) / dist(sec21)
@@ -107,6 +120,16 @@ def ransac_rotation_batch(jobs, iters=600, max_elems=2.5e6):
     Jobs of similar size are padded to one length and go through one set of numpy calls: the one-job
     version spends most of its time in the overhead of ~500 small calls per job.  Same hypotheses,
     same selection (first best), same three refits.  Returns [(R, inlier mask), ...]."""
+    if native.LIB is not None:
+        out = []
+        for x1, x2, f, thr in jobs:
+            n = len(x1); R = np.eye(3); inl = np.zeros(n, np.uint8)
+            if n >= 3:
+                I1, I2 = _ransac_indices(n, iters)
+                x1 = np.ascontiguousarray(x1, np.float64); x2 = np.ascontiguousarray(x2, np.float64)
+                native.LIB.ransac(ptr(x1), ptr(x2), n, f, CX, CY, thr, ptr(I1), ptr(I2), iters, ptr(R), ptr(inl))
+            out.append((R, inl.astype(bool)))
+        return out
     out = [None] * len(jobs)
     order = sorted(range(len(jobs)), key=lambda q: len(jobs[q][0]))
     pos = 0
@@ -207,6 +230,10 @@ def bundle_adjust(R, f, obs, fix=0, iters=30, huber_px=1.5, optimise_f=True, ver
     lam = 1e-3
     npar = 3 * n + 1
 
+    if native.LIB is not None and prior is None:
+        return _bundle_adjust_native(R, f, P, Q, Wt, np.append(seg, K).astype(np.int32), Is.astype(np.int32), Js.astype(np.int32),
+                                     fix, iters, huber_px, optimise_f)
+
     def resid(R, f):
         a = pix_to_bearing(P, f); b = pix_to_bearing(Q, f)
         wa = np.einsum("nij,nj->ni", R[I_], a); wb = np.einsum("nij,nj->ni", R[J_], b)
@@ -304,4 +331,47 @@ def bundle_adjust(R, f, obs, fix=0, iters=30, huber_px=1.5, optimise_f=True, ver
         if not ok or rel < 1e-7:
             break
     e = np.linalg.norm(r, axis=1) * f
+    return R, f, e
+
+
+def _bundle_adjust_native(R, f, P, Q, Wt, seg, Is, Js, fix, iters, hub, optimise_f):
+    """The Levenberg-Marquardt loop of bundle_adjust with the sums over all matches done in C."""
+    n = len(R); npar = 3 * n + 1; lam = 1e-3
+    P, Q, Wt = (np.ascontiguousarray(x, np.float64) for x in (P, Q, Wt))
+    e = np.empty(len(P))
+
+    def ev(R, f, normal=False, err=False):
+        R = np.ascontiguousarray(R, np.float64)
+        H = np.zeros((npar, npar)) if normal else None; g = np.zeros(npar) if normal else None
+        c = native.LIB.ba(ptr(P), ptr(Q), ptr(Wt), ptr(seg), ptr(Is), ptr(Js), len(Is), ptr(R), n, f, CX, CY, hub,
+                          ptr(H) if normal else None, ptr(g) if normal else None, ptr(e) if err else None)
+        return c, H, g
+    free = np.ones(npar, bool)
+    if fix is not None:
+        free[3 * fix:3 * fix + 3] = False
+    if not optimise_f:
+        free[-1] = False
+    ix = np.ix_(free, free)
+    cost = ev(R, f)[0]
+    for it in range(iters):
+        _, H, g = ev(R, f, normal=True)
+        Hf = H[ix]; gf = g[free]; ok = False; rel = 0.0
+        for _try in range(8):
+            Hs = Hf.copy()
+            Hs[np.diag_indices_from(Hs)] *= (1 + lam)
+            Hs[np.diag_indices_from(Hs)] += 1e-9
+            try:
+                dx = np.zeros(npar); dx[free] = -np.linalg.solve(Hs, gf)
+            except np.linalg.LinAlgError:
+                lam *= 10; continue
+            R2 = expm(dx[:3 * n].reshape(n, 3)) @ R; f2 = float(f * np.exp(dx[-1]))
+            c2 = ev(R2, f2)[0]
+            if c2 < cost:
+                rel = (cost - c2) / max(cost, 1e-12)
+                R, f, cost = R2, f2, c2; lam = max(lam / 5, 1e-7); ok = True
+                break
+            lam *= 10
+        if not ok or rel < 1e-7:
+            break
+    ev(R, f, err=True)
     return R, f, e
