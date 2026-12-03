@@ -25,6 +25,7 @@ import render as rd
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GPU_WAIT_S = 20.0          # longest wait for GPU set-up / upload / the final render before the CPU takes over
+RELEASE_AFTER_RENDER = os.environ.get("PANO_GPU_RELEASE", "1") != "0"
 
 SRC = open(os.path.join(os.path.dirname(HERE), "c", "kernels.cu"), encoding="utf-8").read()      # CUDA kernels
 
@@ -91,6 +92,7 @@ class GPURender:
         self.up = threading.Event(); self.n = 0
         self.started = False; self.upload_started = False
         self.gave_up = False                    # set after a timeout: no further waiting, the CPU path is used
+        self.closed = False                     # set by shutdown(): the GPU has been given back
         self.lock = threading.Lock()            # one GPU user at a time (direct-alignment searches run in 6 threads)
 
     # ---------------------------------------------------------------- setup (background)
@@ -110,6 +112,7 @@ class GPURender:
             _ck(cu.cuInit(0))
             dev = _ck(cu.cuDeviceGet(0))
             self.ctx = _ck(cu.cuDevicePrimaryCtxRetain(dev))
+            self.dev = dev
             _ck(cu.cuCtxSetCurrent(self.ctx))
             mj = _ck(cu.cuDeviceGetAttribute(cu.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev))
             mn = _ck(cu.cuDeviceGetAttribute(cu.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev))
@@ -128,7 +131,7 @@ class GPURender:
             self.done.set()
 
     def ready(self):
-        if not self.started or self.gave_up:
+        if not self.started or self.gave_up or self.closed:
             return False
         if not self.done.wait(GPU_WAIT_S):
             self.gave_up = True
@@ -177,6 +180,9 @@ class GPURender:
         threading.Thread(target=self.upload, args=(imgs_u8,), daemon=True).start()
 
     def usable(self):
+        if self.closed:
+            self.err = self.err or "GPU already released"
+            return False
         if not self.upload_started:
             self.err = self.err or "upload not started"
             return False
@@ -187,6 +193,20 @@ class GPURender:
             self.err = self.err or f"photo upload did not finish within {GPU_WAIT_S} s"
             return False
         return self.err is None and self.n > 0
+
+    def shutdown(self):
+        try:
+            t = time.time()
+            with self.lock:
+                cu = self.cu
+                cu.cuCtxSetCurrent(self.ctx)
+                for name in ("d_img", "d_clip", "d_vig", "d_wtab"):
+                    if getattr(self, name, None) is not None:
+                        cu.cuMemFree(getattr(self, name)); setattr(self, name, None)
+                cu.cuDevicePrimaryCtxRelease(self.dev)
+            self.t["gpu_release_s"] = time.time() - t
+        except Exception as e:                  # only a saving of time at exit
+            self.t["gpu_release_error"] = repr(e)
 
     # ---------------------------------------------------------------- render
     def accumulate(self, Rs, f, gains, idx, W, ss, power, kind, gain_weight):
@@ -230,6 +250,11 @@ class GPURender:
         with self.lock:
             a = self.accumulate(Rs, f, gains, idx, W, ss, power, kind, gain_weight)
         self.t["gpu_render_s"] = time.time() - t
+        if RELEASE_AFTER_RENDER:
+            # the GPU is not needed any more: give its memory and the context back now, on a spare core, while the
+            # CPU finishes the image.  At exit the same work is done by the system and the process waits for it.
+            self.closed = True
+            threading.Thread(target=self.shutdown, daemon=True).start()
         return rd.finish(a["num"], a["den"], a["lb"], a["cov"], stats, max(threads, 1))
 
 
