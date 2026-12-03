@@ -13,5 +13,13 @@ if [ -z "$PY" ]; then
   $PY -m pip install -q -r requirements.txt
 fi
 $PY python/native.py --build || echo "C 컴파일 실패: numpy로 계산합니다(느림). gcc 또는 clang을 설치한 뒤 다시 실행하세요"
-if [ "$(uname)" = Linux ]; then $PY python/render_gpu.py --build || echo "GPU 커널 준비 실패: CPU로 계산합니다(느림)"; fi
+if [ "$(uname)" = Linux ]; then
+  # GPU 커널 컴파일러(libnvrtc)가 시스템에 없는 장치(JetPack 6)는 같은 CUDA 버전의 pip 패키지를 .venv 에 넣는다
+  V=$(ls -d /usr/local/cuda-[0-9]*.[0-9]* 2>/dev/null | sed 's/.*cuda-//' | sort -V | tail -1)
+  if [ -n "$V" ] && [ "$PY" = .venv/bin/python ] && ! /sbin/ldconfig -p | grep -q "libnvrtc.so.${V%%.*}"; then
+    $PY -m pip install -q "nvidia-cuda-nvrtc-cu${V%%.*}==$V.*" || true
+  fi
+  R=$($PY python/render_gpu.py --build 2>&1 | tail -1)
+  case "$R" in "gpu ok"*) echo "GPU 준비됨";; *) echo "GPU를 쓸 수 없어 CPU로 계산합니다(느림): $R";; esac
+fi
 echo "준비 끝. 실행: bash run.sh 사진폴더 결과.png"
