@@ -510,7 +510,10 @@ CFG = dict(
     match_nmax=1000, match_first=500, match_redo_deg=75.0,
     # uint8 descriptors and one threaded C call for all pairs (False: float similarity matrices, as before)
     match_u8=True,
-    sift_scale=1.0, sift_redo_below=0, sift_full_below_bytes=0,
+    # features from photos reduced to 0.9 of their size: 19% fewer pixels for SIFT (the slowest step).  Checked on 250
+    # sets: mean quality within 0.002, no set more than 0.07 lower.  0.85 and 0.75 each lost a point on one set, and
+    # mixing sizes inside a set (the two options that follow, left off) lost 20 points on one: do not go further.
+    sift_scale=0.9, sift_redo_below=0, sift_full_below_bytes=0,
     prep_late=True,
     prep_threads=4,                 # background preparation of the photos for blending (while the poses are computed)
     hfov_grid=[72, 73, 74, 75, 76, 77], ransac_px=2.5, ransac_iters=400, min_inliers=8,
