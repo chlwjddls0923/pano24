@@ -17,7 +17,7 @@ import dense as dn
 from render_gpu import _ck
 
 _CPU = dn.eval_candidates
-STATS = {"calls": 0, "cands": 0, "gpu_s": 0.0, "fallback": 0}
+STATS = {"calls": 0, "cands": 0, "gpu_s": 0.0, "fallback": 0, "error": None}
 
 
 class DenseGPU:
@@ -27,6 +27,7 @@ class DenseGPU:
 
     def __init__(self, g):
         self.g = g
+        self.failed = None
         self.views = collections.OrderedDict()     # id(V) -> (V, cov, d_V, d_cov)
         self.scratch = {}                           # name -> (ptr, nbytes)
 
@@ -102,11 +103,15 @@ GPU_DENSE = None
 
 def eval_candidates_gpu(tgt, R_batch, V, cov, Rv, fv, T=20.0, min_overlap=0.10, gain_lim=(0.72, 1.38), chunk=128, return_gain=False):
     """dense.eval_candidates 와 같은 인자·반환."""
-    if GPU_DENSE is None or not GPU_DENSE.g.ready():
+    if GPU_DENSE is None or GPU_DENSE.failed or not GPU_DENSE.g.ready():
         STATS["fallback"] += 1
         return _CPU(tgt, R_batch, V, cov, Rv, fv, T, min_overlap, gain_lim, chunk, return_gain)
     t = time.time()
-    o = GPU_DENSE.eval(tgt, R_batch, V, cov, Rv, fv, T, gain_lim).astype(np.float64)
+    try:
+        o = GPU_DENSE.eval(tgt, R_batch, V, cov, Rv, fv, T, gain_lim).astype(np.float64)
+    except Exception as e:                      # keep going on the CPU; never lose the panorama to a GPU error
+        GPU_DENSE.failed = repr(e); STATS["fallback"] += 1; STATS["error"] = repr(e)
+        return _CPU(tgt, R_batch, V, cov, Rv, fv, T, min_overlap, gain_lim, chunk, return_gain)
     nval = o[:, 0]
     g = np.clip(o[:, 4:7] / np.maximum(o[:, 1:4], 1e-6), gain_lim[0], gain_lim[1])
     nok = float(tgt.ok.sum())

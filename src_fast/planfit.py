@@ -32,7 +32,7 @@ def slot_distance(Rp):
     return D
 
 
-def fit_plan(R_est, idx, cap=12.0, G0=None, max_anchors=None):
+def fit_plan(R_est, idx, cap=12.0, G0=None, max_anchors=None, keep_starts=6):
     """R_est: (n,3,3); idx: indices of images that have a pose.
     Returns G (plan <- est frame), dict image->slot, per-image distance (deg).
     G0: a previous solution; only that start is refined instead of trying every (photo, slot) start."""
@@ -43,6 +43,15 @@ def fit_plan(R_est, idx, cap=12.0, G0=None, max_anchors=None):
     # any correctly posed photo, tried in every non-pole slot, yields the right frame; a few anchors suffice
     anchors = range(len(idx)) if max_anchors is None else np.linspace(0, len(idx) - 1, min(max_anchors, len(idx))).astype(int)
     starts = [G0] if G0 is not None else [R_NOM[s] @ Rs[a].T for a in anchors for s in range(24) if not POLE[s]]
+    if keep_starts and len(starts) > keep_starts:
+        # a wrong start costs several times more than a right one already before any refinement:
+        # rank the starts by that cost and refine only the best few (kept in their original order)
+        c0 = []
+        for G in starts:
+            C = np.minimum(slot_distance(np.einsum("ij,mjk->mik", G, Rs)), cap) ** 2
+            r, c = linear_sum_assignment(C)
+            c0.append(C[r, c].sum())
+        starts = [starts[k] for k in sorted(np.argsort(c0, kind="stable")[:keep_starts])]
     for G in starts:
         for _ in range(6):
             Rp = np.einsum("ij,mjk->mik", G, Rs)

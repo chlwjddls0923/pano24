@@ -13,6 +13,7 @@ class Pyramid:
         self.n = len(lins)
         self.img = {s: [] for s in LEVELS}
         self.bad = {s: [] for s in LEVELS}
+        self._tgt = {}
 
         def levels(ls):                     # one photo; photos are independent -> threads (OpenCV releases the GIL)
             lin, sat = ls
@@ -30,6 +31,14 @@ class Pyramid:
             for out in ex.map(levels, zip(lins, sats)):
                 for s in LEVELS:
                     self.img[s].append(out[s][0]); self.bad[s].append(out[s][1])
+
+
+    def target(self, i, s, f, stride=1):
+        """Samples of photo i at level s (the same for every slot it is tried in)."""
+        key = (i, s, float(f), stride)
+        if key not in self._tgt:
+            self._tgt[key] = Target(self, i, s, f, stride)
+        return self._tgt[key]
 
 
 def remap_any(img, x, y, interp=cv2.INTER_LINEAR, border=cv2.BORDER_REPLICATE):
@@ -166,24 +175,28 @@ class SlotView:
         self.V, self.cov = reference_view(pyr, s, self.Rv, self.fv, w, h, placed, Rs, f, gains)
         self.G, self.s = G, s
         self.pole = abs(self.pitch0) == 90
+        self.cands = {}                 # coarse candidates of this slot, shared by all photos tried in it
 
 
 def coarse_search(pyr, i, G, slot, plan, placed, Rs, f, gains, s=8, step=1.0, span=6.0, T=20.0,
-                  view=None, coarse_step=None, topk=8):
+                  view=None, coarse_step=None, topk=8, fine_span=None):
     """Search over the hand-jitter range of a slot.  Returns (cost, R, overlap).
     coarse_step=None: exhaustive grid at `step` (original).  Otherwise a grid at coarse_step followed by a
     local grid at `step` around the best candidate."""
     sv = view or SlotView(pyr, G, slot, plan, placed, Rs, f, gains, s)
-    tgt = Target(pyr, i, sv.s, f)
+    tgt = pyr.target(i, sv.s, f)
     ev = lambda C: eval_candidates(tgt, C, sv.V, sv.cov, sv.Rv, sv.fv, T=T)
     rng = lambda st: np.arange(-span, span + 1e-6, st)
-    if sv.pole:
-        if coarse_step is None:
-            cands = _pole_cands(G, sv.pitch0, np.arange(0, 360, 2.0), rng(2.0), rng(2.0))
+    cands = sv.cands.get((coarse_step, step, span))
+    if cands is None:
+        if sv.pole:
+            if coarse_step is None:
+                cands = _pole_cands(G, sv.pitch0, np.arange(0, 360, 2.0), rng(2.0), rng(2.0))
+            else:
+                cands = _pole_cands(G, sv.pitch0, np.arange(0, 360, 2 * coarse_step), rng(2 * coarse_step), rng(2 * coarse_step))
         else:
-            cands = _pole_cands(G, sv.pitch0, np.arange(0, 360, 2 * coarse_step), rng(2 * coarse_step), rng(2 * coarse_step))
-    else:
-        cands = _slot_cands(G, sv.yaw0, sv.pitch0, *(rng(step if coarse_step is None else coarse_step),) * 3)
+            cands = _slot_cands(G, sv.yaw0, sv.pitch0, *(rng(step if coarse_step is None else coarse_step),) * 3)
+        sv.cands[(coarse_step, step, span)] = cands
     costs, ov = ev(cands)
     k = int(np.argmin(costs))
     if coarse_step is not None and costs[k] < 1e8:
@@ -193,7 +206,8 @@ def coarse_search(pyr, i, G, slot, plan, placed, Rs, f, gains, s=8, step=1.0, sp
             loc_y = np.arange(-2 * coarse_step, 2 * coarse_step + 1e-6, 2.0)
             local = [rot_z(np.radians(dy)) @ expm(np.radians([a, b, 0.0])) for dy in loc_y for a in loc for b in loc]
         else:
-            loc = np.arange(-coarse_step, coarse_step + 1e-6, step)
+            fs = coarse_step if fine_span is None else fine_span
+            loc = np.arange(-fs, fs + 1e-6, step)
             local = [expm(np.radians([a, b, c])) for a in loc for b in loc for c in loc]
         local = np.array(local)
         best = np.argsort(costs)[:topk]
@@ -206,7 +220,31 @@ def coarse_search(pyr, i, G, slot, plan, placed, Rs, f, gains, s=8, step=1.0, sp
     return float(costs[k]), cands[k], float(ov[k])
 
 
-def refine(pyr, i, R0, src, Rs, f, gains, levels=(4, 2), T=20.0, stride={8: 1, 4: 1, 2: 1, 1: 2}, min_overlap=0.08, xtol_deg=0.003):
+_NEIGHBOURS = np.array([(a, b, c) for a in (-1, 0, 1) for b in (-1, 0, 1) for c in (-1, 0, 1) if (a, b, c) != (0, 0, 0)], float)
+
+
+def pattern_search(fun_batch, c0, step, xtol, max_rounds=60, max_move=None):
+    """Minimise a function of 3 parameters.  Every round evaluates the 26 neighbours of the current point at
+    the current step as ONE batch (one GPU call instead of one call per evaluation as in Powell's method);
+    the point moves to the best neighbour, or the step is halved when no neighbour is better."""
+    p = np.zeros(3); c = c0
+    for _ in range(max_rounds):
+        P = p[None] + step * _NEIGHBOURS
+        cs = fun_batch(P)
+        if max_move is not None:                # stay near the start: flat costs (plain floors) let the point drift
+            cs = np.where(np.abs(P).max(1) <= max_move + 1e-9, cs, 1e9)
+        k = int(np.argmin(cs))
+        if cs[k] < c:
+            p, c = P[k], float(cs[k])
+        else:
+            step *= 0.5
+            if step < xtol:
+                break
+    return p, c
+
+
+def refine(pyr, i, R0, src, Rs, f, gains, levels=(4, 2), T=20.0, stride={8: 1, 4: 1, 2: 1, 1: 2}, min_overlap=0.08, xtol_deg=0.003,
+           method="powell", max_move=None, info=None, step_scale=0.12):
     """Local refinement of a rotation (coarse to fine) against the photos in `src`."""
     from scipy.optimize import minimize       # imported in the background by stitch.py
     R = R0.copy()
@@ -226,7 +264,12 @@ def refine(pyr, i, R0, src, Rs, f, gains, levels=(4, 2), T=20.0, stride={8: 1, 4
         c0 = fun(np.zeros(3))
         if c0 >= 1e8:
             continue
-        init_step = 0.12 * s          # degrees
+        init_step = (0.12 if method != "pattern" else step_scale) * s          # degrees
+        if method == "pattern":
+            fb = lambda P: eval_candidates(tgt, R[None] @ expm(np.radians(P)), V, cov, Rv, fv, T=T, min_overlap=min_overlap)[0]
+            px, cx = pattern_search(fb, c0, init_step, xtol_deg, max_move=max_move)
+            R = R @ expm(np.radians(px)); last = float(cx)
+            continue
         res = minimize(fun, np.zeros(3), method="Powell",
                        options={"xtol": xtol_deg, "ftol": 1e-6, "maxfev": 400, "direc": np.eye(3) * init_step})
         if res.fun <= c0:
@@ -234,4 +277,6 @@ def refine(pyr, i, R0, src, Rs, f, gains, levels=(4, 2), T=20.0, stride={8: 1, 4
             last = float(res.fun)
         else:
             last = float(c0)
+    if info is not None:
+        info["moved_deg"] = float(rot_angle_deg(R @ R0.T))
     return R, last

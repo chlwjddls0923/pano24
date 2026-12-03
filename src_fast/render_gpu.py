@@ -43,32 +43,30 @@ __device__ __forceinline__ void cubic_w(float x, float* c) {   // cv2 interpolat
 extern "C" __global__ void render_acc(
     const unsigned char* __restrict__ img,    // (n, H, W, 3) uint8 BGR
     const float* __restrict__ clip,           // (n, H, W, 3) 0/1
-    const float* __restrict__ vig,            // (H, W)
+    const float* __restrict__ ivig,           // (H, W) 1 / vignetting
     const float* __restrict__ wtab,           // (H, W) blend weight
     const float* __restrict__ R,              // (m, 9) row-major, photos in idx order
     const float* __restrict__ ginv,           // (m, 3) 1 / gain
     const float* __restrict__ gw,             // (m,)  weight factor (gain_weight)
     const int* __restrict__ pid,              // (m,)  photo index into img/clip
+    const float* __restrict__ tlat,           // (H*ss, 2) cos, sin of the latitude of every sub-row
+    const float* __restrict__ tlon,           // (W*ss, 2) sin, cos of the longitude of every sub-column
     int m, double f, int W, int ss,
     float* __restrict__ num, float* __restrict__ den, float* __restrict__ cov, float* __restrict__ lb)
 {
     const int Wi = __W_IMG__, Hi = __H_IMG__;
-    const double cx = __CX__, cy = __CY__;
+    const float cx = (float)__CX__, cy = (float)__CY__, ff = (float)f;   // double precision is very slow on this GPU
     int ox = blockIdx.x * blockDim.x + threadIdx.x;
     int oy = blockIdx.y * blockDim.y + threadIdx.y;
     int H = W / 2;
     if (ox >= W || oy >= H) return;
-    int Wb = W * ss, Hb = H * ss;
     float an[3] = {0, 0, 0}, ad[3] = {0, 0, 0}, al[3] = {0, 0, 0}, ac = 0;
-    const double PI = 3.14159265358979323846;
     for (int sy = 0; sy < ss; sy++) {
         int v = oy * ss + sy;
-        double lat = (0.5 - (v + 0.5) / Hb) * PI;
-        float cla = (float)cos(lat), sla = (float)sin(lat);
+        float cla = tlat[2 * v], sla = tlat[2 * v + 1];
         for (int sx = 0; sx < ss; sx++) {
             int u = ox * ss + sx;
-            double lon = ((u + 0.5) / Wb - 0.5) * 2 * PI;
-            float sl = (float)sin(lon), cl = (float)cos(lon);
+            float sl = tlon[2 * u], cl = tlon[2 * u + 1];
             float d0 = cla * sl, d1 = sla, d2 = cla * cl;
             for (int k = 0; k < m; k++) {
                 const float* r = R + 9 * k;
@@ -76,8 +74,8 @@ extern "C" __global__ void render_acc(
                 float c1 = d0 * r[1] + d1 * r[4] + d2 * r[7];
                 float z  = d0 * r[2] + d1 * r[5] + d2 * r[8];
                 if (!(z > 0.05f)) continue;
-                float x = (float)(f * c0 / z + cx);
-                float y = (float)(-f * c1 / z + cy);
+                float x = ff * c0 / z + cx;
+                float y = -ff * c1 / z + cy;
                 if (!(x >= 0.f && x <= Wi - 1 && y >= 0.f && y <= Hi - 1)) continue;
                 int X = __float2int_rn(x * TAB), Y = __float2int_rn(y * TAB);   // cv2 remap: 1/32 px
                 int ix = X >> 5, iy = Y >> 5;
@@ -93,7 +91,7 @@ extern "C" __global__ void render_acc(
                     float rowc[3] = {0, 0, 0};
                     for (int b = 0; b < 4; b++) {
                         int xx = refl(ix - 1 + b, Wi);
-                        float iv = 1.f / vig[yy * Wi + xx];
+                        float iv = ivig[yy * Wi + xx];
                         const unsigned char* q = I + ((size_t)yy * Wi + xx) * 3;
                         for (int ch = 0; ch < 3; ch++) rowc[ch] += wx[b] * ((float)q[ch] * iv * ginv[3 * k + ch]);
                     }
@@ -131,16 +129,15 @@ __device__ __forceinline__ float bil_const(const float* __restrict__ a, int w, i
 }
 
 __device__ __forceinline__ bool sample(const float* __restrict__ rays, const float* __restrict__ m, int n,
-                                       const float* __restrict__ V, const float* __restrict__ cov, int w, int h, double fv,
+                                       const float* __restrict__ V, const float* __restrict__ cov, int w, int h, float fv,
                                        float* ref) {
     float r0 = rays[3 * n], r1 = rays[3 * n + 1], r2 = rays[3 * n + 2];
     float v0 = r0 * m[0] + r1 * m[1] + r2 * m[2];
     float v1 = r0 * m[3] + r1 * m[4] + r2 * m[5];
     float z  = r0 * m[6] + r1 * m[7] + r2 * m[8];
     if (!(z > 0.05f)) return false;
-    double px = fv * v0 / z + (w - 1) / 2.0, py = -fv * v1 / z + (h - 1) / 2.0;
-    if (!(px >= 0 && px <= w - 1 && py >= 0 && py <= h - 1)) return false;
-    float x = (float)px, y = (float)py;
+    float x = fv * v0 / z + (w - 1) * 0.5f, y = -fv * v1 / z + (h - 1) * 0.5f;
+    if (!(x >= 0.f && x <= (float)(w - 1) && y >= 0.f && y <= (float)(h - 1))) return false;
     int X = __float2int_rn(x * TAB), Y = __float2int_rn(y * TAB);        // cv2 remap: 1/32 px
     int ix = X >> 5, iy = Y >> 5;
     float fx = (X & (TAB - 1)) * (1.f / TAB), fy = (Y & (TAB - 1)) * (1.f / TAB);
@@ -151,13 +148,14 @@ __device__ __forceinline__ bool sample(const float* __restrict__ rays, const flo
 
 extern "C" __global__ void eval_cands(
     const float* __restrict__ rays, const float* __restrict__ col, const unsigned char* __restrict__ tok, int N,
-    const float* __restrict__ V, const float* __restrict__ cov, int w, int h, double fv,
+    const float* __restrict__ V, const float* __restrict__ cov, int w, int h, double fvd,
     const float* __restrict__ M, float glo, float ghi, float T2,
     float* __restrict__ out)                        // (B, 8): nval, sUU[3], sUV[3], esum
 {
     __shared__ float red[8][256];
     __shared__ float g[3];
     const float* m = M + 9 * blockIdx.x;
+    const float fv = (float)fvd;
     int tid = threadIdx.x;
     float a[7] = {0, 0, 0, 0, 0, 0, 0};
     float ref[3];
@@ -236,11 +234,14 @@ class GPURender:
         self.cubin_dir = cubin_dir or os.path.join(os.path.dirname(HERE), "weights", "gpu")
         self.done = threading.Event(); self.err = None; self.t = {}
         self.up = threading.Event(); self.n = 0
+        self.started = False; self.upload_started = False
         self.lock = threading.Lock()            # one GPU user at a time (direct-alignment searches run in 6 threads)
 
     # ---------------------------------------------------------------- setup (background)
     def start(self):
-        threading.Thread(target=self._init, daemon=True).start()
+        if not self.started:
+            self.started = True
+            threading.Thread(target=self._init, daemon=True).start()
 
     def _init(self):
         try:
@@ -254,7 +255,8 @@ class GPURender:
             mj = _ck(cu.cuDeviceGetAttribute(cu.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev))
             mn = _ck(cu.cuDeviceGetAttribute(cu.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev))
             t1 = time.time()
-            path = os.path.join(self.cubin_dir, f"pano_sm{mj}{mn}.cubin")
+            import hashlib                     # the file name carries the kernel source: an old build is never reused
+            path = os.path.join(self.cubin_dir, f"pano_sm{mj}{mn}_{hashlib.sha1(_src().encode()).hexdigest()[:10]}.cubin")
             data = open(path, "rb").read() if os.path.exists(path) else build_cubin(path, f"{mj}{mn}")
             self.mod = _ck(cu.cuModuleLoadData(data))
             self.fn = _ck(cu.cuModuleGetFunction(self.mod, b"render_acc"))
@@ -267,6 +269,8 @@ class GPURender:
             self.done.set()
 
     def ready(self):
+        if not self.started:
+            return False
         self.done.wait()
         return self.err is None
 
@@ -299,7 +303,7 @@ class GPURender:
                     c = cv2.dilate(c, ker)
                 c = np.ascontiguousarray(c, np.float32)
                 _ck(self.cu.cuMemcpyHtoD(int(self.d_clip) + i * px * 12, c.ctypes.data, c.nbytes))
-            self._h2d(self.d_vig, rd.VIG.astype(np.float32))
+            self._h2d(self.d_vig, np.float32(1.0) / rd.VIG.astype(np.float32))
             self.t["gpu_upload_s"] = time.time() - t
         except Exception as e:
             self.err = repr(e)
@@ -307,9 +311,13 @@ class GPURender:
             self.up.set()
 
     def start_upload(self, imgs_u8):
+        self.upload_started = True
         threading.Thread(target=self.upload, args=(imgs_u8,), daemon=True).start()
 
     def usable(self):
+        if not self.upload_started:
+            self.err = self.err or "upload not started"
+            return False
         self.up.wait()
         return self.err is None and self.n > 0
 
@@ -318,16 +326,17 @@ class GPURender:
         cu = self.cu
         _ck(cu.cuCtxSetCurrent(self.ctx))
         H = W // 2
-        gy, gx = np.mgrid[0:H_IMG, 0:W_IMG].astype(np.float32)
-        wtab = np.maximum(rd.weight_map(gx, gy, kind, power, f), 0).astype(np.float32)
-        self._h2d(self.d_wtab, wtab)
+        self._h2d(self.d_wtab, rd.weight_table(kind, power, f))
         m = len(idx)
         Rm = np.stack([np.asarray(Rs[i], np.float32).ravel() for i in idx])
         ginv = np.stack([1.0 / gains[i].astype(np.float32) for i in idx]).astype(np.float32)
         gw = np.array([float(np.mean(gains[i])) ** 2 if gain_weight else 1.0 for i in idx], np.float32)
         pid = np.array(idx, np.int32)
-        small = [self._alloc(a.nbytes) for a in (Rm, ginv, gw, pid)]
-        for d, a in zip(small, (Rm, ginv, gw, pid)):
+        Wb, Hb = W * ss, H * ss
+        lat = (0.5 - (np.arange(Hb) + 0.5) / Hb) * np.pi; lon = ((np.arange(Wb) + 0.5) / Wb - 0.5) * 2 * np.pi
+        tlat = np.stack([np.cos(lat), np.sin(lat)], 1).astype(np.float32); tlon = np.stack([np.sin(lon), np.cos(lon)], 1).astype(np.float32)
+        small = [self._alloc(a.nbytes) for a in (Rm, ginv, gw, pid, tlat, tlon)]
+        for d, a in zip(small, (Rm, ginv, gw, pid, tlat, tlon)):
             self._h2d(d, a)
         d_num = self._alloc(H * W * 12); d_den = self._alloc(H * W * 12); d_cov = self._alloc(H * W * 4); d_lb = self._alloc(H * W * 12)
         import ctypes
@@ -354,60 +363,7 @@ class GPURender:
         with self.lock:
             a = self.accumulate(Rs, f, gains, idx, W, ss, power, kind, gain_weight)
         self.t["gpu_render_s"] = time.time() - t
-        return finish(a["num"], a["den"], a["lb"], a["cov"], stats)
-
-
-def finish(num_f, den_f, lb_f, cov_f, stats):
-    """render.render_erp 의 뒷부분(하이라이트 채우기)을 그대로 옮긴 것."""
-    known = den_f > 1e-5
-    out = np.where(known, num_f / np.maximum(den_f, 1e-9), 0).astype(np.float32)
-    H, W = known.shape[:2]
-    n_fill = int((~known).sum())
-    if n_fill:
-        white = [np.percentile(out[..., c][known[..., c]], 99.95) if known[..., c].any() else 255.0 for c in range(3)]
-        hi = [np.maximum(white[c], lb_f[..., c]) for c in range(3)]
-        est = out.copy(); kn = known.copy()
-        nk = known.sum(2)
-        partial = (nk > 0) & (nk < 3)
-        if partial.any():
-            acc = np.zeros_like(out); cnt = np.zeros_like(out)
-            for c in range(3):
-                for k in range(3):
-                    if k == c:
-                        continue
-                    need = partial & ~known[..., c] & known[..., k]
-                    if not need.any():
-                        continue
-                    both = known[..., c] & known[..., k] & (out[..., k] > 0.85 * white[k])
-                    if both.sum() < 500:
-                        both = known[..., c] & known[..., k] & (out[..., k] > 8)
-                    if both.sum() < 100:
-                        continue
-                    ratio = np.where(both, out[..., c] / np.maximum(out[..., k], 1e-3), 0).astype(np.float32)
-                    rf = rd.fill_pushpull(ratio, both.astype(np.float32))
-                    acc[..., c][need] += (out[..., k] * rf)[need]; cnt[..., c][need] += 1
-            got = cnt > 0
-            for c in range(3):
-                g_ = got[..., c]
-                if g_.any():
-                    v = acc[..., c][g_] / cnt[..., c][g_]
-                    est[..., c][g_] = np.clip(v, lb_f[..., c][g_], hi[c][g_])
-            kn |= got
-        rest = ~kn
-        if rest.any():
-            full = kn.all(2).astype(np.float32)
-            for c in range(3):
-                if not rest[..., c].any():
-                    continue
-                fill = np.clip(rd.fill_pushpull(est[..., c] * full, full), lb_f[..., c], hi[c])
-                est[..., c][rest[..., c]] = fill[rest[..., c]]
-        out = est
-    if stats is not None:
-        if stats.get("debug"):
-            stats["known"] = known; stats["lb"] = lb_f
-        stats["filled_fraction"] = n_fill / (3.0 * H * W)
-        stats["uncovered_fraction"] = float((cov_f == 0).mean())
-    return out
+        return rd.finish(a["num"], a["den"], a["lb"], a["cov"], stats, max(threads, 1))
 
 
 if __name__ == "__main__":

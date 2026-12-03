@@ -3,6 +3,7 @@ import numpy as np
 import cv2
 from concurrent.futures import ThreadPoolExecutor
 from threadpoolctl import threadpool_limits
+import threading
 from geom import *
 
 _DIRS = {}
@@ -63,9 +64,10 @@ def _contains_dir(R, f, d):
     return (-1 <= x <= W_IMG) and (-1 <= y <= H_IMG)
 
 
-def project_rows(R, f, W, H, v0, v1):
-    """Photo pixel coordinates (x, y) for ERP rows v0:v1; inside = lands on the photo."""
-    d = dirs_cached(W, H)[v0:v1].reshape(-1, 3)
+def project_rows(R, f, W, H, v0, v1, c0=0, c1=None):
+    """Photo pixel coordinates (x, y) for ERP rows v0:v1 (columns c0:c1); inside = lands on the photo."""
+    c1 = W if c1 is None else c1
+    d = dirs_cached(W, H)[v0:v1, c0:c1].reshape(-1, 3)
     c = d @ R.astype(np.float32)                 # R^T d
     z = c[:, 2]
     ok = z > 0.05
@@ -73,7 +75,7 @@ def project_rows(R, f, W, H, v0, v1):
     x = (f * c[:, 0] / zs + CX).astype(np.float32)
     y = (-f * c[:, 1] / zs + CY).astype(np.float32)
     inside = ok & (x >= 0) & (x <= W_IMG - 1) & (y >= 0) & (y <= H_IMG - 1)
-    shp = (v1 - v0, W)
+    shp = (v1 - v0, c1 - c0)
     return x.reshape(shp), y.reshape(shp), inside.reshape(shp)
 
 
@@ -115,7 +117,31 @@ def prep_photo(img_u8):
     return lin, sat, clip
 
 
-def estimate_gains(lins, sats, Rs, f, idx=None, W=1024, lam=1e-3, threads=6):
+_WTAB = {}
+_WLOCK = threading.Lock()
+
+
+def weight_table(kind, power, f):
+    """Blend weight of every photo pixel (it only depends on the position inside the photo).  Cached, so it
+    can be computed in the background as soon as the focal length is final."""
+    key = (kind, float(power), float(f))
+    with _WLOCK:
+        if key not in _WTAB:
+            gy, gx = np.mgrid[0:H_IMG, 0:W_IMG].astype(np.float32)
+            _WTAB.clear()
+            _WTAB[key] = np.maximum(weight_map(gx, gy, kind, power, f), 0).astype(np.float32)
+        return _WTAB[key]
+
+
+def gain_inputs(lin, sat):
+    """The pose-independent inputs of estimate_gains for one photo: smoothed photo and 'do not use' mask."""
+    small = cv2.GaussianBlur(lin, (0, 0), 1.5)
+    bad = cv2.dilate(sat.astype(np.uint8), np.ones((5, 5), np.uint8))
+    dark = (lin.max(2) < 12).astype(np.uint8)
+    return small, np.maximum(bad, dark).astype(np.float32)
+
+
+def estimate_gains(lins, sats, Rs, f, idx=None, W=1024, lam=1e-3, threads=6, pre=None):
     """Per-photo, per-channel gains from the overlap regions.  For every overlapping pair the ratio of the
     summed intensities gives log g_i - log g_j; all pairs are solved together by weighted least squares
     with the anchor 'mean log gain = 0' (same idea as lite360GS global_align_depth_scales_4walls).
@@ -127,23 +153,25 @@ def estimate_gains(lins, sats, Rs, f, idx=None, W=1024, lam=1e-3, threads=6):
     coslat = np.cos(np.radians(90 - (np.arange(H) + 0.5) * 180 / H)).astype(np.float32)[:, None]
     def layer(i):
         v0, v1 = footprint_rows(Rs[i], f, H)
-        x, y, inside = project_rows(Rs[i], f, W, H, v0, v1)
-        small = cv2.GaussianBlur(lins[i], (0, 0), 1.5)
+        cs = footprint_cols(Rs[i], f, W)        # only the columns the photo reaches (all of them at a pole / the seam)
+        c0, c1 = cs[0] if len(cs) == 1 else (0, W)
+        x, y, inside = project_rows(Rs[i], f, W, H, v0, v1, c0, c1)
+        small, badf = pre[i] if pre is not None else gain_inputs(lins[i], sats[i])
         col = cv2.remap(small, x, y, cv2.INTER_LINEAR)
-        bad = cv2.dilate(sats[i].astype(np.uint8), np.ones((5, 5), np.uint8))
-        dark = (lins[i].max(2) < 12).astype(np.uint8)
-        b = cv2.remap(np.maximum(bad, dark).astype(np.float32), x, y, cv2.INTER_LINEAR)
+        b = cv2.remap(badf, x, y, cv2.INTER_LINEAR)
         m = inside & (b < 0.01) & (x > 3) & (x < W_IMG - 4) & (y > 3) & (y < H_IMG - 4)
-        return (v0, v1, col, m)
+        return (v0, v1, col, m, c0, c1)
     dirs_cached(W, H)                           # fill the cache before the threads start
 
     def pair(ij):
         i, j = ij
         v0 = max(layers[i][0], layers[j][0]); v1 = min(layers[i][1], layers[j][1])
-        if v1 - v0 < 4:
+        c0 = max(layers[i][4], layers[j][4]); c1 = min(layers[i][5], layers[j][5])
+        if v1 - v0 < 4 or c1 <= c0:
             return None
-        ci = layers[i][2][v0 - layers[i][0]:v1 - layers[i][0]]; mi = layers[i][3][v0 - layers[i][0]:v1 - layers[i][0]]
-        cj = layers[j][2][v0 - layers[j][0]:v1 - layers[j][0]]; mj = layers[j][3][v0 - layers[j][0]:v1 - layers[j][0]]
+        cut = lambda L, a: a[v0 - L[0]:v1 - L[0], c0 - L[4]:c1 - L[4]]
+        ci = cut(layers[i], layers[i][2]); mi = cut(layers[i], layers[i][3])
+        cj = cut(layers[j], layers[j][2]); mj = cut(layers[j], layers[j][3])
         m = mi & mj
         wsum = float((m * coslat[v0:v1]).sum())
         if wsum < 150:
@@ -179,12 +207,14 @@ def estimate_gains(lins, sats, Rs, f, idx=None, W=1024, lam=1e-3, threads=6):
     return g
 
 
-def fill_pushpull(val, wgt, thr=0.5):
-    """Smoothly fill pixels with wgt < thr from their surroundings (pyramid push-pull). Horizontal wrap."""
+def fill_pushpull(val, wgt, thr=0.5, fill_only=False):
+    """Smoothly fill pixels with wgt < thr from their surroundings (pyramid push-pull). Horizontal wrap.
+    fill_only: the caller reads the result only where wgt == 0; there the finest level is just the
+    up-sampled coarser level (alpha = 0), so its blend is skipped (same values at those pixels)."""
     H, W = val.shape
     pad = W // 4
-    v = np.concatenate([val[:, -pad:], val, val[:, :pad]], 1) * 1.0
-    w = np.concatenate([wgt[:, -pad:], wgt, wgt[:, :pad]], 1) * 1.0
+    v = np.concatenate([val[:, -pad:], val, val[:, :pad]], 1)
+    w = np.concatenate([wgt[:, -pad:], wgt, wgt[:, :pad]], 1)
     levels = [(v * w, w)]
     while min(levels[-1][0].shape) > 8:
         a, b = levels[-1]
@@ -194,11 +224,93 @@ def fill_pushpull(val, wgt, thr=0.5):
     cur = a / np.maximum(b, 1e-6)
     if (b <= 1e-6).any():
         cur[b <= 1e-6] = a.sum() / max(b.sum(), 1e-6)
-    for a, b in reversed(levels[:-1]):
+    for li in range(len(levels) - 2, -1, -1):
+        a, b = levels[li]
         up = cv2.resize(cur, (a.shape[1], a.shape[0]), interpolation=cv2.INTER_LINEAR)
+        if fill_only and li == 0:
+            cur = up
+            break
         alpha = np.clip(b / thr, 0, 1)
         cur = alpha * (a / np.maximum(b, 1e-6)) + (1 - alpha) * up
     return cur[:, pad:pad + W].astype(np.float32)
+
+
+def finish(num_f, den_f, lb_f, cov_f, stats=None, threads=6):
+    """Weighted sums -> image, and filling of the pixels where every photo is clipped.
+    1) pixels where only some channels are clipped keep the colour of the surroundings: the channel ratio
+       (smooth even where brightness is not) is filled and multiplied by a measured channel;
+    2) whatever is still unknown is filled smoothly from fully known pixels (same support for all channels,
+       so no colour cast).  Both are kept above the lower bound given by the clipped photos.
+    Same arithmetic as the original full-frame code, but the per-pixel steps only touch the pixels to fill
+    and the independent fills run in threads."""
+    H, W = den_f.shape[:2]
+    known = np.empty((H, W, 3), bool); out = np.empty((H, W, 3), np.float32)
+
+    def div(r0):
+        r1 = min(r0 + 128, H)
+        k = den_f[r0:r1] > 1e-5
+        known[r0:r1] = k
+        out[r0:r1] = np.where(k, num_f[r0:r1] / np.maximum(den_f[r0:r1], 1e-9), 0)
+    with ThreadPoolExecutor(threads) as ex:
+        list(ex.map(div, range(0, H, 128)))
+        n_fill = known.size - int(np.count_nonzero(known))
+        if n_fill:
+            kc = list(ex.map(lambda c: np.ascontiguousarray(known[..., c]), range(3)))
+            oc = list(ex.map(lambda c: np.ascontiguousarray(out[..., c]), range(3)))
+            white = list(ex.map(lambda c: np.percentile(oc[c][kc[c]], 99.95) if kc[c].any() else 255.0, range(3)))
+            idx = [np.flatnonzero(~kc[c]) for c in range(3)]         # per channel: pixels to fill
+            lbv = [lb_f.reshape(-1, 3)[idx[c], c] for c in range(3)]
+            hiv = [np.maximum(white[c], lbv[c]) for c in range(3)]
+            flat = out.reshape(-1, 3)
+            pairs = [(c, k) for c in range(3) for k in range(3) if k != c]
+
+            def ratio_fill(ck):
+                c, k = ck
+                m = kc[k].ravel()[idx[c]]                             # channel c unknown, channel k measured
+                if not m.any():
+                    return None
+                kk = kc[c] & kc[k]
+                # clipped pixels are bright: take the colour ratio from other bright pixels only
+                both = kk & (oc[k] > 0.85 * white[k])
+                if both.sum() < 500:
+                    both = kk & (oc[k] > 8)
+                if both.sum() < 100:
+                    return None
+                ratio = np.where(both, oc[c] / np.maximum(oc[k], 1e-3), 0).astype(np.float32)
+                rf = fill_pushpull(ratio, both.astype(np.float32), fill_only=True)
+                ii = idx[c][m]
+                return m, oc[k].ravel()[ii] * rf.ravel()[ii]
+            res = dict(zip(pairs, ex.map(ratio_fill, pairs)))
+            kn = [k_.copy() for k_ in kc]
+            rest = []
+            for c in range(3):
+                acc = np.zeros(len(idx[c]), np.float32); cnt = np.zeros(len(idx[c]), np.float32)
+                for k in range(3):
+                    if k != c and res[(c, k)] is not None:
+                        m, v = res[(c, k)]
+                        acc[m] += v; cnt[m] += 1
+                g = cnt > 0
+                if g.any():
+                    v = np.clip(acc[g] / cnt[g], lbv[c][g], hiv[c][g])
+                    oc[c].ravel()[idx[c][g]] = v; flat[idx[c][g], c] = v
+                    kn[c].ravel()[idx[c][g]] = True
+                rest.append(~g)
+            if any(r.any() for r in rest):
+                full = (kn[0] & kn[1] & kn[2]).astype(np.float32)
+
+                def smooth_fill(c):
+                    if not rest[c].any():
+                        return
+                    pp = fill_pushpull(oc[c] * full, full, fill_only=True)
+                    ii = idx[c][rest[c]]
+                    flat[ii, c] = np.clip(pp.ravel()[ii], lbv[c][rest[c]], hiv[c][rest[c]])
+                list(ex.map(smooth_fill, range(3)))
+    if stats is not None:
+        if stats.get("debug"):
+            stats["known"] = known; stats["lb"] = lb_f
+        stats["filled_fraction"] = n_fill / (3.0 * H * W)
+        stats["uncovered_fraction"] = float((cov_f == 0).mean())
+    return out
 
 
 def render_erp(lins, clips, Rs, f, gains, idx=None, W=2048, ss=3, power=1.0, kind="linear",
@@ -217,8 +329,7 @@ def render_erp(lins, clips, Rs, f, gains, idx=None, W=2048, ss=3, power=1.0, kin
     num_f = np.zeros((H, W, 3), np.float32); den_f = np.zeros((H, W, 3), np.float32)
     lb_f = np.zeros((H, W, 3), np.float32); cov_f = np.zeros((H, W), np.float32)
     # the blend weight only depends on the position inside the photo: tabulate it once, then sample it
-    gy, gx = np.mgrid[0:H_IMG, 0:W_IMG].astype(np.float32)
-    wtab = np.maximum(weight_map(gx, gy, kind, power, f), 0).astype(np.float32)
+    wtab = weight_table(kind, power, f)
     lon = ((np.arange(Wb) + 0.5) / Wb - 0.5) * 2 * np.pi
     sl, cl = np.sin(lon).astype(np.float32), np.cos(lon).astype(np.float32)
     def do_strip(r0):                      # strips are independent -> one thread each
@@ -267,56 +378,4 @@ def render_erp(lins, clips, Rs, f, gains, idx=None, W=2048, ss=3, power=1.0, kin
         with threadpool_limits(1, user_api="blas"):
             with ThreadPoolExecutor(threads) as ex:
                 list(ex.map(do_strip, range(0, H, strip)))
-    known = den_f > 1e-5
-    out = np.where(known, num_f / np.maximum(den_f, 1e-9), 0).astype(np.float32)
-    n_fill = int((~known).sum())
-    if n_fill:
-        white = [np.percentile(out[..., c][known[..., c]], 99.95) if known[..., c].any() else 255.0 for c in range(3)]
-        hi = [np.maximum(white[c], lb_f[..., c]) for c in range(3)]
-        est = out.copy(); kn = known.copy()
-        # 1) pixels where only some channels are clipped: keep the colour of the surroundings, i.e. fill the
-        #    channel ratio (smooth even where brightness is not) and multiply by a measured channel
-        nk = known.sum(2)
-        partial = (nk > 0) & (nk < 3)
-        if partial.any():
-            acc = np.zeros_like(out); cnt = np.zeros_like(out)
-            for c in range(3):
-                for k in range(3):
-                    if k == c:
-                        continue
-                    need = partial & ~known[..., c] & known[..., k]
-                    if not need.any():
-                        continue
-                    # clipped pixels are bright: take the colour ratio from other bright pixels only
-                    both = known[..., c] & known[..., k] & (out[..., k] > 0.85 * white[k])
-                    if both.sum() < 500:
-                        both = known[..., c] & known[..., k] & (out[..., k] > 8)
-                    if both.sum() < 100:
-                        continue
-                    ratio = np.where(both, out[..., c] / np.maximum(out[..., k], 1e-3), 0).astype(np.float32)
-                    rf = fill_pushpull(ratio, both.astype(np.float32))
-                    acc[..., c][need] += (out[..., k] * rf)[need]; cnt[..., c][need] += 1
-            got = cnt > 0
-            for c in range(3):
-                g_ = got[..., c]
-                if g_.any():
-                    v = acc[..., c][g_] / cnt[..., c][g_]
-                    est[..., c][g_] = np.clip(v, lb_f[..., c][g_], hi[c][g_])
-            kn |= got
-        # 2) whatever is still unknown: smooth fill from fully known pixels (same support for all channels,
-        #    so no colour cast), kept above the lower bound given by the clipped photos
-        rest = ~kn
-        if rest.any():
-            full = kn.all(2).astype(np.float32)
-            for c in range(3):
-                if not rest[..., c].any():
-                    continue
-                fill = np.clip(fill_pushpull(est[..., c] * full, full), lb_f[..., c], hi[c])
-                est[..., c][rest[..., c]] = fill[rest[..., c]]
-        out = est
-    if stats is not None:
-        if stats.get("debug"):
-            stats["known"] = known; stats["lb"] = lb_f
-        stats["filled_fraction"] = n_fill / (3.0 * H * W)
-        stats["uncovered_fraction"] = float((cov_f == 0).mean())
-    return out
+    return finish(num_f, den_f, lb_f, cov_f, stats, max(threads, 1))
