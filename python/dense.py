@@ -159,12 +159,17 @@ def make_virtual_view(G, slot_yaw, slot_pitch, f, s, margin_deg=8.0):
 
 def _pole_cands(G, pitch0, yaws, tilts_a, tilts_b):
     base = slot_rotation(G, 0.0, pitch0, 0.0)
-    return np.array([base @ expm(np.radians([a, b, 0.0])) @ rot_z(np.radians(y))
-                     for y in yaws for a in tilts_a for b in tilts_b])
+    # the same products as one call per candidate, in the same order (y outermost), without thousands of small calls
+    tilt = base @ expm(np.radians(np.array([[a, b, 0.0] for a in tilts_a for b in tilts_b])))
+    spin = np.array([rot_z(np.radians(y)) for y in yaws])
+    return (tilt[None] @ spin[:, None]).reshape(-1, 3, 3)
 
 
 def _slot_cands(G, yaw0, pitch0, dys, dps, drs):
-    return np.array([slot_rotation(G, yaw0 + dy, pitch0 + dp, dr) for dy in dys for dp in dps for dr in drs])
+    ry = np.array([rot_y(np.radians(yaw0 + dy)) for dy in dys]); rx = np.array([rot_x(np.radians(pitch0 + dp)) for dp in dps])
+    rz = np.array([rot_z(np.radians(dr)) for dr in drs])
+    R = (ry[:, None] @ rx[None])[:, :, None] @ rz[None, None]           # (yaw, pitch, roll) order of slot_rotation
+    return (G.T @ R).reshape(-1, 3, 3)
 
 
 class SlotView:
