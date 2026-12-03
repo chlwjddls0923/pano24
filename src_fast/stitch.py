@@ -176,21 +176,26 @@ def feature_stage(imgs, cfg, after_match=None):
 
 
 def spanning_tree(pairs, n, min_edge):
+    """Rotations of the LARGEST connected group of photos (strongest edges first).  The strongest edge alone must
+    not decide: it can belong to a small separate group, and all the other photos would be thrown away."""
     edges = sorted(((k, v) for k, v in pairs.items() if v[1].sum() >= min_edge), key=lambda kv: -kv[1][1].sum())
-    if not edges:
-        return {}, None
-    R = {}
-    root = edges[0][0][0]
-    R[root] = np.eye(3)
-    changed = True
-    while changed:
-        changed = False
-        for (i, j), (Rij, inl) in edges:
-            if i in R and j not in R:
-                R[j] = R[i] @ Rij.T; changed = True; break
-            if j in R and i not in R:
-                R[i] = R[j] @ Rij; changed = True; break
-    return R, root
+    best, best_root, seen = {}, None, set()
+    for (r, _), _ in edges:
+        if r in seen:
+            continue
+        R = {r: np.eye(3)}
+        changed = True
+        while changed:
+            changed = False
+            for (i, j), (Rij, inl) in edges:
+                if i in R and j not in R:
+                    R[j] = R[i] @ Rij.T; changed = True; break
+                if j in R and i not in R:
+                    R[i] = R[j] @ Rij; changed = True; break
+        seen |= set(R)
+        if len(R) > len(best):
+            best, best_root = R, r
+    return best, best_root
 
 
 def global_poses(putative, pairs, f, n, cfg):
