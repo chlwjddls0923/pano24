@@ -52,6 +52,7 @@ def supervise():
         os.kill(pid, signal.SIGKILL)
     print(f"GPU run failed ({why}): starting again on the CPU", flush=True)
     os.environ["PANO_CPU_ONLY"] = "1"
+    os.environ["PANO_NATIVE"] = "0"             # the crash may also have come from the compiled C code
 
 
 if __name__ == "__main__" and hasattr(os, "fork"):

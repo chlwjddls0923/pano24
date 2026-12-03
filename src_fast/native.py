@@ -21,8 +21,20 @@ def build():
     out = lib_path(); os.makedirs(os.path.dirname(out), exist_ok=True)
     tmp = out + ".tmp"
     subprocess.run([os.environ.get("CC", "cc"), "-O3", "-mcpu=native", "-fno-math-errno", "-fno-trapping-math", "-std=gnu11", "-shared", "-fPIC", SRC, "-o", tmp, "-lm"], check=True)
+    with open(tmp, "rb+") as fh:
+        os.fsync(fh.fileno()); digest = hashlib.sha1(fh.read()).hexdigest()
+    with open(out + ".sha1", "w") as fh:
+        fh.write(digest)
     os.replace(tmp, out)
     return out
+
+
+def damaged(path):
+    """True if the library differs from what was built (loading a damaged one can kill the process)."""
+    try:
+        return hashlib.sha1(open(path, "rb").read()).hexdigest() != open(path + ".sha1").read().strip()
+    except OSError:
+        return False                            # no library / no checksum: CDLL decides
 
 
 def ptr(a):
@@ -33,7 +45,10 @@ def _load():
     if os.environ.get("PANO_NATIVE", "1") == "0":
         return None
     try:
-        L = ctypes.CDLL(lib_path())
+        path = lib_path()
+        if damaged(path):
+            return None
+        L = ctypes.CDLL(path)
         P = ctypes.c_void_p
         L.best2.argtypes = [P, I, I] + [P] * 6; L.best2.restype = None
         L.ransac.argtypes = [P, P, I, D, D, D, D, P, P, I, P, P]
