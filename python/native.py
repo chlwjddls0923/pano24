@@ -56,6 +56,7 @@ def _load():
         L.guided.argtypes = [P, P, I, P, P, I, P, P, I, I, P, D, D, D, D, D, D, D, P, P]
         L.match_pairs.argtypes = [P, P, P, P, P, I, D, D, P, P, P, I]; L.match_pairs.restype = I
         L.prep_photo.argtypes = [P, P, P, P, P, I]; L.prep_photo.restype = None
+        L.kth_pair.argtypes = [P, P, ctypes.c_long, ctypes.c_long, P, P]; L.kth_pair.restype = ctypes.c_long
         L.lsap.argtypes = [I, I, P, P]; L.lsap.restype = I
         L.to_u8.argtypes = [P, ctypes.c_long, D, P, I]; L.to_u8.restype = None
         L.pushpull_fill.argtypes = [P, P, I, I, D, P]; L.pushpull_fill.restype = I

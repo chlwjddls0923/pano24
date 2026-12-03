@@ -788,3 +788,47 @@ int lsap(int nr, int nc, const double *cost, int *col4row)
     free(u); free(v); free(sp); free(path); free(row4col); free(remaining); free(SR); free(SC);
     return bad;
 }
+
+/* ---------------------------------------------------------------- two neighbouring order statistics of the known values
+ * The k-th and (k+1)-th smallest of x[i] with known[i] (k from 0), without sorting or copying: two counting
+ * passes over the bit patterns (for floats >= 0 the order of the bits is the order of the values).
+ * Returns the number of known values; lo/hi are set when k + 1 < that number.  Negative or NaN values: returns -1. */
+long kth_pair(const float *x, const uint8_t *known, long n, long k, float *lo, float *hi)
+{
+    static const int SH = 16;
+    long *hist = (long *)calloc(1 << 16, sizeof(long)), cnt = 0;
+    if (!hist) return -1;
+    for (long i = 0; i < n; i++)
+        if (known[i]) {
+            uint32_t b; memcpy(&b, x + i, 4);
+            if (b >> 31 || (b & 0x7f800000u) == 0x7f800000u) { if (x[i] != 0.f) { free(hist); return -1; } b = 0; }
+            hist[b >> SH]++; cnt++;
+        }
+    if (k < 0 || k + 1 >= cnt) { free(hist); return cnt; }
+    float res[2];
+    for (int w = 0; w < 2; w++) {
+        long target = k + w, acc = 0; int bin = 0;
+        while (acc + hist[bin] <= target) acc += hist[bin++];
+        long m = hist[bin], r = target - acc;           /* r-th smallest inside this bin */
+        uint32_t *v = (uint32_t *)malloc(sizeof(uint32_t) * (size_t)m); long c = 0;
+        if (!v) { free(hist); return -1; }
+        for (long i = 0; i < n; i++)
+            if (known[i]) {
+                uint32_t b; memcpy(&b, x + i, 4);
+                if (b >> 31) b = 0;
+                if ((int)(b >> SH) == bin) v[c++] = b;
+            }
+        /* selection by counting the low 16 bits */
+        long *h2 = (long *)calloc(1 << 16, sizeof(long));
+        if (!h2) { free(v); free(hist); return -1; }
+        for (long i = 0; i < m; i++) h2[v[i] & 0xffff]++;
+        long a2 = 0; int low = 0;
+        while (a2 + h2[low] <= r) a2 += h2[low++];
+        uint32_t bits = ((uint32_t)bin << SH) | (uint32_t)low;
+        memcpy(&res[w], &bits, 4);
+        free(h2); free(v);
+    }
+    free(hist);
+    *lo = res[0]; *hi = res[1];
+    return cnt;
+}

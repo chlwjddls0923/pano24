@@ -304,6 +304,24 @@ def fill_pushpull(val, wgt, thr=0.5, fill_only=False):
     return cur[:, pad:pad + W].astype(np.float32)
 
 
+def _percentile_known(x, known, q):
+    """np.percentile(x[known], q) for a float32 image: the two neighbouring order statistics come from a counting
+    selection in C (no copy of the known values, no partition), the interpolation is numpy's own single-precision
+    formula (checked against np.percentile on thousands of arrays).  Anything unusual: numpy itself."""
+    if native.LIB is not None and x.dtype == np.float32 and x.flags.c_contiguous and known.flags.c_contiguous:
+        cnt = int(np.count_nonzero(known))
+        if cnt >= 2:
+            vi = np.float32((cnt - 1) * np.true_divide(q, np.float32(100)))
+            k = int(np.floor(vi)); t = np.float32(vi - np.floor(vi))
+            lo = np.zeros(1, np.float32); hi = np.zeros(1, np.float32)
+            if native.LIB.kth_pair(ptr(x), ptr(known.view(np.uint8)), x.size, min(k, cnt - 2), ptr(lo), ptr(hi)) == cnt:
+                if k + 1 >= cnt:
+                    return np.float32(hi[0])
+                d = np.float32(hi[0] - lo[0])
+                return np.float32(hi[0] - d * (np.float32(1) - t)) if t >= 0.5 else np.float32(lo[0] + d * t)
+    return np.percentile(x[known], q)
+
+
 def finish(num_f, den_f, lb_f, cov_f, stats=None, threads=6, pre=None):
     """Weighted sums -> image, and filling of the pixels where every photo is clipped.
     1) pixels where only some channels are clipped keep the colour of the surroundings: the channel ratio
@@ -331,7 +349,7 @@ def finish(num_f, den_f, lb_f, cov_f, stats=None, threads=6, pre=None):
         if n_fill:
             kc = list(ex.map(lambda c: np.ascontiguousarray(known[..., c]), range(3)))
             oc = list(ex.map(lambda c: np.ascontiguousarray(out[..., c]), range(3)))
-            white = list(ex.map(lambda c: np.percentile(oc[c][kc[c]], 99.95) if kc[c].any() else 255.0, range(3)))
+            white = list(ex.map(lambda c: _percentile_known(oc[c], kc[c], 99.95) if kc[c].any() else 255.0, range(3)))
             idx = [np.flatnonzero(~kc[c]) for c in range(3)]         # per channel: pixels to fill
             lbv = [lb_f.reshape(-1, 3)[idx[c], c] for c in range(3)]
             hiv = [np.maximum(white[c], lbv[c]) for c in range(3)]
