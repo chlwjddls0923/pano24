@@ -269,11 +269,18 @@ def estimate_gains(lins, sats, Rs, f, idx=None, W=1024, lam=1e-3, threads=6, pre
     return g
 
 
+FILL_NATIVE = True
+
+
 def fill_pushpull(val, wgt, thr=0.5, fill_only=False):
     """Smoothly fill pixels with wgt < thr from their surroundings (pyramid push-pull). Horizontal wrap.
     fill_only: the caller reads the result only where wgt == 0; there the finest level is just the
     up-sampled coarser level (alpha = 0), so its blend is skipped (same values at those pixels)."""
     H, W = val.shape
+    if fill_only and FILL_NATIVE and native.LIB is not None:
+        v = np.ascontiguousarray(val, np.float32); g = np.ascontiguousarray(wgt, np.float32); o = np.empty((H, W), np.float32)
+        if not native.LIB.pushpull_fill(ptr(v), ptr(g), H, W, float(thr), ptr(o)):
+            return o
     pad = W // 4
     v = np.concatenate([val[:, -pad:], val, val[:, :pad]], 1)
     w = np.concatenate([wgt[:, -pad:], wgt, wgt[:, :pad]], 1)

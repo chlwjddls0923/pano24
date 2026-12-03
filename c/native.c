@@ -534,3 +534,77 @@ void prep_photo(const uint8_t *restrict img, const float *restrict vig, float *r
         sat[p] = mx >= 250; dark[p] = fm < 12.f;
     }
 }
+
+/* ---------------------------------------------------------------- push-pull fill (render.fill_pushpull with fill_only)
+ * The same pyramid: 2x2 means down (horizontal wrap through a pad of W/4 on both sides), bilinear x2 up with a
+ * blend by the weight at every level but the finest; the result is the up-sampled second level. */
+static void up2(const float *restrict in, int h, int w, float *restrict out, int x0, int x1)
+{   /* out: (2h) x (x1 - x0), columns x0 .. x1 of the 2w wide up-sampled image; pixel centres as in cv2.resize */
+    for (int y = 0; y < 2 * h; y++) {
+        int ya = y / 2, yb = (y & 1) ? ya + 1 : ya - 1;
+        if (yb < 0) yb = 0;
+        if (yb >= h) yb = h - 1;
+        const float *ra = in + (size_t)ya * w, *rb = in + (size_t)yb * w; float *o = out + (size_t)y * (x1 - x0);
+        for (int x = x0; x < x1; x++) {
+            int xa = x / 2, xb = (x & 1) ? xa + 1 : xa - 1;
+            if (xb < 0) xb = 0;
+            if (xb >= w) xb = w - 1;
+            float top = 0.75f * ra[xa] + 0.25f * ra[xb], bot = 0.75f * rb[xa] + 0.25f * rb[xb];
+            o[x - x0] = 0.75f * top + 0.25f * bot;
+        }
+    }
+}
+
+/* val, wgt, out: H x W floats.  Returns 1 if the sizes do not halve evenly (the caller then uses the numpy code). */
+int pushpull_fill(const float *val, const float *wgt, int H, int W, double thr, float *out)
+{
+    int pad = W / 4, Wp = W + 2 * pad, NL = 0, h = H, w = Wp;
+    if (W % 4 || pad % 2) return 1;
+    while ((h < w ? h : w) > 8) { if (h % 2 || w % 2) return 1; h /= 2; w /= 2; NL++; }
+    if (NL < 1 || NL > 20) return 1;
+    float *A[21] = {0}, *B[21] = {0}; int ok = 1;
+    for (int l = 1; l <= NL; l++) {
+        size_t n = (size_t)(H >> l) * (Wp >> l);
+        A[l] = (float *)malloc(sizeof(float) * n); B[l] = (float *)malloc(sizeof(float) * n);
+        if (!A[l] || !B[l]) ok = 0;
+    }
+    float *cur = NULL, *up = NULL;
+    if (ok) { cur = (float *)malloc(sizeof(float) * (size_t)(H / 2) * (Wp / 2)); up = (float *)malloc(sizeof(float) * (size_t)(H / 2) * (Wp / 2)); ok = cur && up; }
+    if (ok) {
+        int h1 = H / 2, w1 = Wp / 2;
+        for (int y = 0; y < h1; y++) {
+            const float *v0 = val + (size_t)(2 * y) * W, *v1 = v0 + W, *g0 = wgt + (size_t)(2 * y) * W, *g1 = g0 + W;
+            float *a = A[1] + (size_t)y * w1, *b = B[1] + (size_t)y * w1;
+            for (int x = 0; x < w1; x++) {
+                int s = 2 * x - pad; if (s < 0) s += W; else if (s >= W) s -= W;
+                a[x] = (v0[s] * g0[s] + v0[s + 1] * g0[s + 1] + v1[s] * g1[s] + v1[s + 1] * g1[s + 1]) * 0.25f;
+                b[x] = (g0[s] + g0[s + 1] + g1[s] + g1[s + 1]) * 0.25f;
+            }
+        }
+        for (int l = 2; l <= NL; l++) {
+            int hl = H >> l, wl = Wp >> l, wq = wl * 2;
+            for (int y = 0; y < hl; y++)
+                for (int x = 0; x < wl; x++) {
+                    const float *p = A[l - 1] + (size_t)(2 * y) * wq + 2 * x, *r = B[l - 1] + (size_t)(2 * y) * wq + 2 * x;
+                    A[l][(size_t)y * wl + x] = (p[0] + p[1] + p[wq] + p[wq + 1]) * 0.25f;
+                    B[l][(size_t)y * wl + x] = (r[0] + r[1] + r[wq] + r[wq + 1]) * 0.25f;
+                }
+        }
+        int hl = H >> NL, wl = Wp >> NL; size_t n = (size_t)hl * wl; double sa = 0, sb = 0; int empty = 0;
+        for (size_t k = 0; k < n; k++) { sa += A[NL][k]; sb += B[NL][k]; if (B[NL][k] <= 1e-6f) empty = 1; }
+        float mean = (float)(sa / (sb > 1e-6 ? sb : 1e-6));
+        for (size_t k = 0; k < n; k++) cur[k] = B[NL][k] <= 1e-6f && empty ? mean : A[NL][k] / (B[NL][k] > 1e-6f ? B[NL][k] : 1e-6f);
+        for (int l = NL - 1; l >= 1; l--) {
+            hl = H >> l; wl = Wp >> l; n = (size_t)hl * wl;
+            up2(cur, hl / 2, wl / 2, up, 0, wl);
+            for (size_t k = 0; k < n; k++) {
+                float b = B[l][k], al = (float)(b / thr); al = al < 0 ? 0 : (al > 1 ? 1 : al);
+                cur[k] = al * (A[l][k] / (b > 1e-6f ? b : 1e-6f)) + (1 - al) * up[k];
+            }
+        }
+        up2(cur, H / 2, Wp / 2, out, pad, pad + W);
+    }
+    for (int l = 1; l <= NL; l++) { free(A[l]); free(B[l]); }
+    free(cur); free(up);
+    return !ok;
+}
