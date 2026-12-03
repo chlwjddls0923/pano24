@@ -26,6 +26,7 @@ import render as rd
 HERE = os.path.dirname(os.path.abspath(__file__))
 GPU_WAIT_S = 20.0          # longest wait for GPU set-up / upload / the final render before the CPU takes over
 RELEASE_AFTER_RENDER = os.environ.get("PANO_GPU_RELEASE", "1") != "0"
+OUT_W = 2048              # width of the panorama the output buffers are prepared for
 
 SRC = open(os.path.join(os.path.dirname(HERE), "c", "kernels.cu"), encoding="utf-8").read()      # CUDA kernels
 
@@ -169,6 +170,9 @@ class GPURender:
                 c = np.ascontiguousarray(c, np.uint8)
                 _ck(self.cu.cuMemcpyHtoD(int(self.d_clip) + i * px * 3, c.ctypes.data, c.nbytes))
             self._h2d(self.d_vig, np.float32(1.0) / rd.VIG.astype(np.float32))
+            # the output buffers of the usual panorama size, allocated here in the background instead of at render time
+            self.out_key = (OUT_W, OUT_W // 2)
+            self.d_out = [self._alloc(OUT_W * (OUT_W // 2) * k) for k in (12, 12, 4, 12)]
             self.t["gpu_upload_s"] = time.time() - t
         except Exception as e:
             self.err = repr(e)
@@ -203,6 +207,9 @@ class GPURender:
                 for name in ("d_img", "d_clip", "d_vig", "d_wtab"):
                     if getattr(self, name, None) is not None:
                         cu.cuMemFree(getattr(self, name)); setattr(self, name, None)
+                for d in getattr(self, "d_out", None) or []:
+                    cu.cuMemFree(d)
+                self.d_out = None
                 cu.cuDevicePrimaryCtxRelease(self.dev)
             self.t["gpu_release_s"] = time.time() - t
         except Exception as e:                  # only a saving of time at exit
@@ -225,7 +232,11 @@ class GPURender:
         small = [self._alloc(a.nbytes) for a in (Rm, ginv, gw, pid, tlat, tlon)]
         for d, a in zip(small, (Rm, ginv, gw, pid, tlat, tlon)):
             self._h2d(d, a)
-        d_num = self._alloc(H * W * 12); d_den = self._alloc(H * W * 12); d_cov = self._alloc(H * W * 4); d_lb = self._alloc(H * W * 12)
+        ready_made = getattr(self, "out_key", None) == (W, H) and getattr(self, "d_out", None)
+        if ready_made:
+            d_num, d_den, d_cov, d_lb = self.d_out
+        else:
+            d_num = self._alloc(H * W * 12); d_den = self._alloc(H * W * 12); d_cov = self._alloc(H * W * 4); d_lb = self._alloc(H * W * 12)
         import ctypes
         vals = [ctypes.c_uint64(int(self.d_img)), ctypes.c_uint64(int(self.d_clip)), ctypes.c_uint64(int(self.d_vig)),
                 ctypes.c_uint64(int(self.d_wtab))] + [ctypes.c_uint64(int(d)) for d in small] + \
@@ -239,7 +250,7 @@ class GPURender:
         for k, d, shp in (("num", d_num, (H, W, 3)), ("den", d_den, (H, W, 3)), ("cov", d_cov, (H, W)), ("lb", d_lb, (H, W, 3))):
             a = np.empty(shp, np.float32)
             _ck(cu.cuMemcpyDtoH(a.ctypes.data, d, a.nbytes)); out[k] = a
-        for d in small + [d_num, d_den, d_cov, d_lb]:
+        for d in small + ([] if ready_made else [d_num, d_den, d_cov, d_lb]):
             cu.cuMemFree(d)
         return out
 
