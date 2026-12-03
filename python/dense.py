@@ -9,7 +9,10 @@ LEVELS = (8, 4, 2, 1)
 
 
 class Pyramid:
-    def __init__(self, lins, sats, threads=6):
+    def __init__(self, lins, sats, threads=6, levels=None):
+        """levels: the pyramid levels that will be read (default all).  The others are not built: each costs a pass
+        over every photo, and this object is waited for when photos need direct alignment."""
+        LEVELS = tuple(s for s in globals()["LEVELS"] if levels is None or s in levels)
         self.n = len(lins)
         self.img = {s: [] for s in LEVELS}
         self.bad = {s: [] for s in LEVELS}

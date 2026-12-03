@@ -338,10 +338,12 @@ def run(images_dir, out_path, cfg, dump=None):
         start_prep()
     Rs, f, placed, root, good = global_poses(putative, pairs, f, n, cfg)
     pyr_f = None
+    # levels the direct alignment reads: 8 for the search, then the refinement (and polish) levels
+    pyr_levels = {8} | set(cfg["place_refine_levels"]) | (set(cfg["polish_levels"]) if cfg["polish_sweeps"] > 0 else set())
     if len(placed) < n:                         # some photos will need direct alignment: build its pyramid meanwhile
         def build_pyr():
             pp = [p.result() for p in prep_f]
-            return dn.Pyramid([p[0] for p in pp], [p[1] for p in pp], threads=cfg["threads"])
+            return dn.Pyramid([p[0] for p in pp], [p[1] for p in pp], threads=cfg["threads"], levels=pyr_levels)
         pyr_f = ThreadPoolExecutor(1).submit(build_pyr)
 
     # --- capture pattern
@@ -375,7 +377,7 @@ def run(images_dir, out_path, cfg, dump=None):
     unplaced = [i for i in range(n) if i not in placed]
     pyr = None
     if unplaced or cfg["polish_sweeps"] > 0:
-        pyr = pyr_f.result() if pyr_f is not None else dn.Pyramid(lins, sats, threads=cfg["threads"])
+        pyr = pyr_f.result() if pyr_f is not None else dn.Pyramid(lins, sats, threads=cfg["threads"], levels=pyr_levels)
     dense_placed = []
     while unplaced:
         if time_left() < cfg["min_step_s"]:
