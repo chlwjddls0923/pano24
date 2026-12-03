@@ -32,6 +32,21 @@ def prefetch():
     page from an SD card is slow; when they are, this costs a millisecond."""
     if os.environ.get("PANO_PREFETCH", "1") == "0":
         return
+    try:                                        # the photos first: a new set is not in memory yet, and the worker
+        d = None                                # process needs them as soon as its imports are done
+        for k, a in enumerate(sys.argv):
+            if a == "--images" and k + 1 < len(sys.argv):
+                d = sys.argv[k + 1]
+            elif a.startswith("--images="):
+                d = a.split("=", 1)[1]
+        if d and os.environ.get("PANO_PREFETCH_PHOTOS", "1") != "0":
+            for n in os.listdir(d):
+                if n.lower().endswith((".jpg", ".jpeg", ".png")):
+                    fd = os.open(os.path.join(d, n), os.O_RDONLY)
+                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_WILLNEED)
+                    os.close(fd)
+    except Exception:
+        pass
     try:
         with open(PREFETCH_LIST) as fh:
             for path in fh.read().split("\n"):
