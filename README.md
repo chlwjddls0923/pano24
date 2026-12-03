@@ -2,46 +2,47 @@
 
 사진 24장(864×648)으로 360° 파노라마(2048×1024 PNG)를 만든다. AI 모델 없이 Jetson에서 세트당 약 3.5초(수업용 Jetson, 훈련 10세트 평균), 품질 98.75점.
 
-## 실행 (Mac, Jetson)
+## 실행 (수업용 Jetson)
 
-**1. 받기**
+환경과 컴파일은 이미 끝나 있다. 팀 폴더 `~/pano24_c`, 파이썬 환경 `pano`.
 
-```bash
-git clone https://github.com/chlwjddls0923/pano24
-cd pano24
-```
+**1. 사진 넣기:** `data/t01/`에 사진 24장(864×648 JPG)을 넣는다.
 
-**2. 준비: 처음 한 번만** (인터넷, 파이썬 3.10~3.13, gcc 또는 clang 필요)
+**2. 실행**
 
 ```bash
-bash setup.sh
+conda activate pano
+cd ~/pano24_c
+bash run.sh
 ```
 
-**3. 실행: 둘 중 하나**
+결과: `results/t01.png`(파노라마)와 `results/t01.log`(실행 기록). 끝나면 `t01: 완료 약 4초`처럼 표시된다.
+
+- 세트가 더 있으면 `data/t02/`처럼 폴더를 만들어 사진을 넣는다. `bash run.sh`가 사진이 든 폴더를 모두 실행한다.
+- `conda activate pano`를 빼면 시스템 파이썬으로 돌아 느려진다(약 6.4초).
+- 명령 한 줄로 직접 실행할 때 (경로를 직접 적는다):
 
 ```bash
-bash run.sh                            # data/t01 ~ data/t10 의 사진 → results/t01.png ~ t10.png
-bash run.sh data/t01 results/t01.png   # 한 세트만
+mamba run -n pano python /home/team5/pano24_c/python/stitch_gpu.py --images /home/team5/pano24_c/data/t01 --out /home/team5/pano24_c/results/t01.png
 ```
 
-이미 만든 conda/mamba 환경으로 한 세트를 바로 실행할 때 (수업용 Jetson의 팀 환경 `pano` 예시):
-
-```bash
-mamba run -n pano python python/stitch_gpu.py --images data/t01 --out results/t01.png
-```
-
-### 평가 제출용 명령
+### 평가 제출용
 
 ```
 환경 이름: pano
 실행 명령: mamba run -n pano python /home/team5/pano24_c/python/stitch_gpu.py --images {images} --out {out}
 ```
 
-`{images}`와 `{out}`은 그대로 둔다. 평가 도구(`run_eval.py`)가 세트마다 평가 사진 폴더와 결과 파일 경로로 바꿔 넣는다.
+`{images}`와 `{out}`은 그대로 제출한다. 평가 도구(`run_eval.py`)가 세트마다 평가 사진 폴더와 결과 파일 경로로 바꿔 넣는다. 직접 실행할 때 중괄호를 그대로 두면 동작하지 않는다.
 
-- 사진 넣는 법: [data/README.md](data/README.md). 다른 경로는 `DATA=/경로/sets bash run.sh`.
-- 이미 만든 파이썬 환경을 쓸 때: `PY=/경로/python bash setup.sh`, `PY=/경로/python bash run.sh ...`
-- Mac은 GPU 없이 CPU로 계산한다. Jetson에서 GPU나 C 코드를 못 쓰면 느려질 뿐 결과는 나온다.
+### 다른 장치에 새로 설치할 때 (Mac, 다른 Jetson)
+
+```bash
+git clone https://github.com/chlwjddls0923/pano24 && cd pano24
+bash setup.sh        # 처음 한 번: 파이썬 환경(.venv)과 컴파일. 이후 conda activate 없이 bash run.sh
+```
+
+이미 준비된 수업용 Jetson의 `~/pano24_c`에서는 `setup.sh`를 실행하지 않는다.
 
 ## 결과 (최신 4개 버전)
 
