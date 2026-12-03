@@ -59,7 +59,7 @@ def wrap(obj, name, label=None):
 
 
 for n in ("load_images", "feature_stage", "extract_sift", "match_desc", "ransac_rotation_batch", "spanning_tree", "global_poses",
-          "bundle_adjust", "fit_plan", "guided_matches", "prep_photo", "gain_inputs", "estimate_gains", "weight_table",
+          "bundle_adjust", "fit_plan", "guided_matches", "match_pairs", "quantize_desc", "prep_all", "prep_photo", "gain_inputs", "estimate_gains", "weight_table",
           "render_erp", "save_png"):
     wrap(stitch, n)
 for n in ("Pyramid", "SlotView", "coarse_search", "refine", "eval_candidates"):

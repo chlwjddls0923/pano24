@@ -290,6 +290,50 @@ static void row_dots(const uint8_t *restrict a, const uint8_t *restrict B, int m
 #endif
 }
 
+#if defined(__ARM_FEATURE_DOTPROD)
+/* one row of the first photo against all m descriptors of the second: column statistics (cb, cs, ci) and the row's
+ * best / second best / index, four descriptors per step, everything in vector registers */
+static void row_step(const uint8_t *restrict a, const uint8_t *restrict B, int m, int i, int32_t *restrict cb, int32_t *restrict cs,
+                     int32_t *restrict ci, int32_t *rbest, int32_t *rsecond, int32_t *rindex)
+{
+    const uint8x16_t a0 = vld1q_u8(a), a1 = vld1q_u8(a + 16), a2 = vld1q_u8(a + 32), a3 = vld1q_u8(a + 48),
+                     a4 = vld1q_u8(a + 64), a5 = vld1q_u8(a + 80), a6 = vld1q_u8(a + 96), a7 = vld1q_u8(a + 112);
+    const uint32x4_t z = vdupq_n_u32(0);
+    const int32_t first[4] = {0, 1, 2, 3};
+    int32x4_t lb = vdupq_n_s32(-1), lc = vdupq_n_s32(-1), lx = vdupq_n_s32(0), jv = vld1q_s32(first);
+    const int32x4_t vi = vdupq_n_s32(i), four = vdupq_n_s32(4);
+    int j = 0;
+#define DOT1(b) vaddq_u32(vdotq_u32(vdotq_u32(vdotq_u32(vdotq_u32(z, a0, vld1q_u8(b)), a2, vld1q_u8((b) + 32)), a4, vld1q_u8((b) + 64)), a6, vld1q_u8((b) + 96)), \
+                          vdotq_u32(vdotq_u32(vdotq_u32(vdotq_u32(z, a1, vld1q_u8((b) + 16)), a3, vld1q_u8((b) + 48)), a5, vld1q_u8((b) + 80)), a7, vld1q_u8((b) + 112)))
+    for (; j + 4 <= m; j += 4) {
+        const uint8_t *b = B + (size_t)j * DLEN;
+        uint32x4_t s0 = DOT1(b), s1 = DOT1(b + DLEN), s2 = DOT1(b + 2 * DLEN), s3 = DOT1(b + 3 * DLEN);
+        int32x4_t v = vreinterpretq_s32_u32(vpaddq_u32(vpaddq_u32(s0, s1), vpaddq_u32(s2, s3)));
+        int32x4_t b4 = vld1q_s32(cb + j), c4 = vld1q_s32(cs + j), i4 = vld1q_s32(ci + j);
+        vst1q_s32(cs + j, vmaxq_s32(c4, vminq_s32(v, b4)));
+        vst1q_s32(ci + j, vbslq_s32(vcgtq_s32(v, b4), vi, i4));
+        vst1q_s32(cb + j, vmaxq_s32(v, b4));
+        lc = vmaxq_s32(lc, vminq_s32(v, lb));
+        lx = vbslq_s32(vcgtq_s32(v, lb), jv, lx);
+        lb = vmaxq_s32(v, lb);
+        jv = vaddq_s32(jv, four);
+    }
+    int32_t b[4], c[4], x[4]; vst1q_s32(b, lb); vst1q_s32(c, lc); vst1q_s32(x, lx);
+    int32_t best = -1, second = -1; int at = 0;
+    for (int l = 0; l < 4; l++) {
+        if (b[l] > best || (b[l] == best && x[l] < at)) { if (best > second) second = best; best = b[l]; at = x[l]; } else if (b[l] > second) second = b[l];
+        if (c[l] > second) second = c[l];
+    }
+    for (; j < m; j++) {
+        int32_t v = (int32_t)vaddvq_u32(DOT1(B + (size_t)j * DLEN)), bb = cb[j];
+        if (v > bb) { cs[j] = bb; cb[j] = v; ci[j] = i; } else if (v > cs[j]) cs[j] = v;
+        if (v > best) { second = best; best = v; at = j; } else if (v > second) second = v;
+    }
+#undef DOT1
+    *rbest = best; *rsecond = second; *rindex = at;
+}
+#endif
+
 /* matches of one pair, written as (i, j) with ascending i; returns their number.  w: scratch of 4 m + 3 n ints */
 static int match_one(const uint8_t *A, int n, const uint8_t *B, int m, double ratio, double scale2, int32_t *out, int32_t *w)
 {
@@ -297,6 +341,10 @@ static int match_one(const uint8_t *A, int n, const uint8_t *B, int m, double ra
     int32_t *restrict v = w, *restrict cb = w + m, *restrict cs = w + 2 * m, *restrict ci = w + 3 * m;
     int32_t *ri = w + 4 * m, *rb = ri + n, *rs = rb + n;
     for (int j = 0; j < m; j++) { cb[j] = -1; cs[j] = -1; ci[j] = 0; }
+#if defined(__ARM_FEATURE_DOTPROD)
+    (void)v;
+    for (int i = 0; i < n; i++) row_step(A + (size_t)i * DLEN, B, m, i, cb, cs, ci, rb + i, rs + i, ri + i);
+#else
     for (int i = 0; i < n; i++) {
         row_dots(A + (size_t)i * DLEN, B, m, v);
         int32_t best = -1;
@@ -316,6 +364,7 @@ static int match_one(const uint8_t *A, int n, const uint8_t *B, int m, double ra
         for (int j = at + 1; j < m; j++) second = v[j] > second ? v[j] : second;
         ri[i] = at; rb[i] = best; rs[i] = second;
     }
+#endif
     int k = 0;
     for (int i = 0; i < n; i++) {
         int j = ri[i];
