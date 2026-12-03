@@ -24,6 +24,7 @@ from geom import W_IMG, H_IMG, CX, CY   # noqa: E402
 import render as rd
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+GPU_WAIT_S = 20.0          # longest wait for GPU set-up / upload / the final render before the CPU takes over
 
 SRC = r"""
 #define TAB 32
@@ -243,6 +244,7 @@ class GPURender:
         self.done = threading.Event(); self.err = None; self.t = {}
         self.up = threading.Event(); self.n = 0
         self.started = False; self.upload_started = False
+        self.gave_up = False                    # set after a timeout: no further waiting, the CPU path is used
         self.lock = threading.Lock()            # one GPU user at a time (direct-alignment searches run in 6 threads)
 
     # ---------------------------------------------------------------- setup (background)
@@ -280,9 +282,12 @@ class GPURender:
             self.done.set()
 
     def ready(self):
-        if not self.started:
+        if not self.started or self.gave_up:
             return False
-        self.done.wait()
+        if not self.done.wait(GPU_WAIT_S):
+            self.gave_up = True
+            self.err = self.err or f"GPU set-up did not finish within {GPU_WAIT_S} s"
+            return False
         return self.err is None
 
     def _alloc(self, nbytes):
@@ -329,7 +334,12 @@ class GPURender:
         if not self.upload_started:
             self.err = self.err or "upload not started"
             return False
-        self.up.wait()
+        if self.gave_up:
+            return False
+        if not self.up.wait(GPU_WAIT_S):
+            self.gave_up = True
+            self.err = self.err or f"photo upload did not finish within {GPU_WAIT_S} s"
+            return False
         return self.err is None and self.n > 0
 
     # ---------------------------------------------------------------- render

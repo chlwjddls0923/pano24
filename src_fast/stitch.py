@@ -57,10 +57,51 @@ def load_images(images_dir):
     names = sorted(n for n in os.listdir(images_dir) if n.lower().endswith((".jpg", ".jpeg", ".png")))
     with ThreadPoolExecutor(6) as ex:                   # JPEG decoding releases the GIL
         imgs = list(ex.map(lambda n: cv2.imread(os.path.join(images_dir, n), cv2.IMREAD_COLOR), names))
+    keep_n, keep_i = [], []
     for n_, im in zip(names, imgs):
-        if im is None or im.shape[:2] != (H_IMG, W_IMG):
-            raise SystemExit(f"unexpected image {n_}")
-    return names, imgs
+        if im is None:
+            log(f"cannot read {n_}: ignored")
+            continue
+        if im.shape[:2] != (H_IMG, W_IMG):              # not expected (the task gives 864x648); better than giving up
+            log(f"photo {n_} is {im.shape[1]}x{im.shape[0]}: resized to {W_IMG}x{H_IMG}")
+            im = cv2.resize(im, (W_IMG, H_IMG), interpolation=cv2.INTER_AREA)
+        keep_n.append(n_); keep_i.append(im)
+    if not keep_i:
+        raise ValueError(f"no readable photo in {images_dir}")
+    return keep_n, keep_i
+
+
+def save_png(path, img_u8, fast=True):
+    """Write `img_u8` (BGR) as a PNG at `path`, whatever its extension (readers go by content), creating the
+    folder if needed.  fast: uncompressed PNG written directly (filter 0 + stored deflate blocks) - the same
+    pixels as cv2.imwrite at compression 0 in about half the time; falls back to OpenCV if anything goes wrong."""
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    except OSError:
+        pass
+    if fast:
+        try:
+            import struct
+            import zlib
+            h, w = img_u8.shape[:2]
+            raw = np.empty((h, 1 + 3 * w), np.uint8)
+            raw[:, 0] = 0                                # filter type 0 on every row
+            raw[:, 1:] = cv2.cvtColor(img_u8, cv2.COLOR_BGR2RGB).reshape(h, 3 * w)
+            idat = zlib.compress(raw, 0)                 # level 0: stored blocks, no compression work
+            chunk = lambda tag, data: struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(data, zlib.crc32(tag)))
+            with open(path, "wb") as fh:
+                fh.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)))
+                fh.write(struct.pack(">I", len(idat)) + b"IDAT")
+                fh.write(idat)
+                fh.write(struct.pack(">I", zlib.crc32(idat, zlib.crc32(b"IDAT"))) + chunk(b"IEND", b""))
+            return
+        except Exception as e:
+            log(f"fast PNG writer failed ({e!r}), using OpenCV")
+    ok, buf = cv2.imencode(".png", img_u8, [cv2.IMWRITE_PNG_COMPRESSION, 0])
+    if not ok:
+        raise IOError("PNG encoding failed")
+    with open(path, "wb") as fh:
+        fh.write(buf.tobytes())
 
 
 # ------------------------------------------------------------------ feature stage
@@ -381,7 +422,7 @@ def run(images_dir, out_path, cfg, dump=None):
     erp = erp * cfg["output_scale"]
     out = np.clip(erp + 0.5, 0, 255).astype(np.uint8)
     assert out.shape == (1024, 2048, 3)
-    cv2.imwrite(out_path, out, [cv2.IMWRITE_PNG_COMPRESSION, 0])   # fastest write; pixels are the same
+    save_png(out_path, out, fast=cfg["fast_png"])
     log(f"wrote {out_path}  (photos used {len(placed)}/{n}, uncovered {st['uncovered_fraction'] * 100:.3f}%, filled {st['filled_fraction'] * 100:.2f}%, hfov {f_to_hfov(f):.3f} deg)")
 
 
@@ -403,7 +444,7 @@ CFG = dict(
     # evaluation (previous behaviour)
     dense_coarse_step=2.0, dense_fine_span=1.0, dense_batch_margin=5.0, dense_min_view_cov=0.05,
     place_refine_levels=(4,), refine_method="pattern", refine_step=0.24, refine_max_move=None,
-    budget_s=240.0, render_reserve_s=45.0, min_step_s=20.0,
+    budget_s=240.0, render_reserve_s=45.0, min_step_s=20.0, fast_png=True,
 )
 # the previous behaviour of the three settings above, e.g. STITCH_SET="match_first=0;refine_method='powell';dense_fine_span=None"
 
@@ -415,8 +456,40 @@ def write_fallback(images_dir, out_path):
         mean = np.mean([im.reshape(-1, 3).mean(0) for im in imgs], 0)
     except Exception:
         mean = np.full(3, 128.0)
-    cv2.imwrite(out_path, np.tile(np.clip(mean, 0, 255).astype(np.uint8), (1024, 2048, 1)))
+    save_png(out_path, np.ascontiguousarray(np.tile(np.clip(mean, 0, 255).astype(np.uint8), (1024, 2048, 1))), fast=False)
     log(f"wrote fallback {out_path}")
+
+
+def parse_settings(cfg, items):
+    """key=value overrides from --set / STITCH_SET; a malformed entry is reported and skipped."""
+    for kv in items:
+        try:
+            k, v = kv.strip().split("=", 1)
+            cfg[k.strip()] = ast.literal_eval(v)
+        except Exception as e:
+            log(f"setting {kv!r} ignored ({e!r})")
+    return cfg
+
+
+def main_guarded(work, images_dir, out_path):
+    """Run `work`; whatever happens (any exception, even SystemExit), a 2048x1024 PNG exists at out_path afterwards."""
+    if out_path:
+        try:
+            if os.path.exists(out_path):
+                os.remove(out_path)                     # a file from an earlier run must not pass as this run's result
+        except OSError:
+            pass
+    try:
+        work()
+    except BaseException:
+        import traceback
+        traceback.print_exc()
+    if out_path and not (os.path.isfile(out_path) and os.path.getsize(out_path) > 0):
+        try:
+            write_fallback(images_dir, out_path)
+        except BaseException:
+            import traceback
+            traceback.print_exc()
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
@@ -425,16 +498,7 @@ if __name__ == "__main__":
     ap.add_argument("--dump", default=None, help="optional .npz with the estimated poses (diagnostics)")
     ap.add_argument("--set", action="append", default=[], help="override a config value, e.g. --set feather_power=2")
     a = ap.parse_args()
-    cfg = dict(CFG)
-    for kv in a.set + [x for x in os.environ.get("STITCH_SET", "").split(";") if x.strip()]:
-        k, v = kv.strip().split("=", 1)
-        cfg[k] = ast.literal_eval(v)
-    try:
-        run(a.images, a.out, cfg, a.dump)
-    except Exception:
-        import traceback
-        traceback.print_exc()
-        if a.out and not os.path.exists(a.out):
-            write_fallback(a.images, a.out)
+    cfg = parse_settings(dict(CFG), a.set + [x for x in os.environ.get("STITCH_SET", "").split(";") if x.strip()])
+    main_guarded(lambda: run(a.images, a.out, cfg, a.dump), a.images, a.out)
     sys.stdout.flush(); sys.stderr.flush()
     os._exit(0)                               # the PNG is written: skip interpreter teardown

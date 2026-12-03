@@ -14,6 +14,7 @@ usage: python src_fast/stitch_gpu.py --images DIR --out out.png [--gpu-parts ren
 """
 import os
 import sys
+import threading
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -41,11 +42,21 @@ stitch.HOOKS["after_match"].append(gpu_start)
 
 def render_erp_gpu(*a, **k):
     if GPU.usable():
-        try:
-            r = GPU.render_erp(*a, **k); USED["gpu"] = True
-            return r
-        except Exception as e:
-            GPU.err = repr(e)
+        # in a helper thread with a deadline: a GPU call that never returns must not cost the whole set
+        box = {}
+
+        def work():
+            try:
+                box["r"] = GPU.render_erp(*a, **k)
+            except Exception as e:
+                box["e"] = repr(e)
+        t = threading.Thread(target=work, daemon=True)
+        t.start(); t.join(rg.GPU_WAIT_S)
+        if "r" in box:
+            USED["gpu"] = True
+            return box["r"]
+        GPU.err = box.get("e") or f"render did not finish within {rg.GPU_WAIT_S} s"
+        GPU.gave_up = True
     stitch.log(f"gpu: not used ({GPU.err}), CPU render")
     return _orig_render(*a, **k)
 
@@ -76,7 +87,6 @@ def stats():
 
 if __name__ == "__main__":
     import argparse
-    import ast
     ap = argparse.ArgumentParser()
     ap.add_argument("--images", required=True)
     ap.add_argument("--out", default=None)
@@ -86,17 +96,11 @@ if __name__ == "__main__":
     a = ap.parse_args()
     if a.gpu_parts is not None:
         configure(a.gpu_parts)
-    cfg = dict(stitch.CFG)
-    for kv in a.set + [x for x in os.environ.get("STITCH_SET", "").split(";") if x.strip()]:
-        k, v = kv.strip().split("=", 1)
-        cfg[k] = ast.literal_eval(v)
+    cfg = stitch.parse_settings(dict(stitch.CFG), a.set + [x for x in os.environ.get("STITCH_SET", "").split(";") if x.strip()])
+    stitch.main_guarded(lambda: stitch.run(a.images, a.out, cfg, a.dump), a.images, a.out)
     try:
-        stitch.run(a.images, a.out, cfg, a.dump)
+        stitch.log(f"gpu: {stats()}")
     except Exception:
-        import traceback
-        traceback.print_exc()
-        if a.out and not os.path.exists(a.out):
-            stitch.write_fallback(a.images, a.out)
-    stitch.log(f"gpu: {stats()}")
+        pass
     sys.stdout.flush(); sys.stderr.flush()
     os._exit(0)                               # the PNG is written: skip interpreter and CUDA teardown
