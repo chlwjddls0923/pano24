@@ -61,6 +61,7 @@ def supervise():
 if __name__ == "__main__" and hasattr(os, "fork"):
     supervise()
 sys.path.insert(0, HERE)
+import malloc_tune       # noqa: E402,F401  before anything allocates: see malloc_tune.py
 import blas_threads       # noqa: E402,F401  first: decides the BLAS threads before numpy is imported
 import render_gpu as rg   # noqa: E402
 import dense_gpu as dg    # noqa: E402

@@ -24,6 +24,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import malloc_tune                               # noqa: F401  before anything allocates: see malloc_tune.py
 from blas_threads import threadpool_limits      # before numpy: see blas_threads.py
 
 import numpy as np
