@@ -9,14 +9,18 @@ from native import ptr
 SIFT_BIAS = 0.25   # OpenCV SIFT reports keypoints 0.25 px too far right/down (2x up-sampled base image)
 
 
-def extract_sift(gray_u8, contrast=0.012, nmax=6000):
+def extract_sift(gray_u8, contrast=0.012, nmax=6000, scale=1.0):
     sift = cv2.SIFT_create(nfeatures=nmax, contrastThreshold=contrast, edgeThreshold=12, sigma=1.6)
+    if scale != 1.0:                        # experiment: features from a reduced photo
+        gray_u8 = cv2.resize(gray_u8, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
     kps, des = sift.detectAndCompute(gray_u8, None)
     if des is None or len(kps) == 0:
         return np.zeros((0, 2)), np.zeros((0, 128), np.float32)
     order = np.argsort([-k.response for k in kps])          # strongest first (used for the first matching pass)
     kps = [kps[k] for k in order]; des = des[order]
     xy = np.array([k.pt for k in kps], np.float64) - SIFT_BIAS
+    if scale != 1.0:
+        xy = (xy + 0.5) / scale - 0.5
     des = des.astype(np.float32)
     des /= des.sum(1, keepdims=True) + 1e-7
     des = np.sqrt(des)                      # RootSIFT (unit L2 norm)
