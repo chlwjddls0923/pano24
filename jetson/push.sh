@@ -5,6 +5,6 @@ set -e
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 DEST=${JETSON_DIR:-choi}
 ssh "$JETSON" "mkdir -p $DEST/data/train/sets"
-rsync -az --delete --exclude __pycache__ "$ROOT/src" "$ROOT/jetson" "$JETSON:$DEST/"
+rsync -az --delete --exclude __pycache__ "$ROOT/src" "$ROOT/src_fast" "$ROOT/jetson" "$JETSON:$DEST/"
 rsync -az --include '*/' --include 'public/***' --exclude '*' "$ROOT/data/train/sets/" "$JETSON:$DEST/data/train/sets/"
 echo "pushed to $JETSON:$DEST"
