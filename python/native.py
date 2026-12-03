@@ -1,5 +1,5 @@
 """Loads the compiled native.c (LIB is None without it: the numpy code is used).
-Build once per device:  python src_fast/native.py --build     PANO_NATIVE=0 switches it off."""
+Build once per device:  python python/native.py --build     PANO_NATIVE=0 switches it off."""
 import ctypes
 import hashlib
 import os
@@ -7,7 +7,7 @@ import platform
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SRC = os.path.join(HERE, "native.c")
+SRC = os.path.join(os.path.dirname(HERE), "c", "native.c")
 D, I = ctypes.c_double, ctypes.c_int
 
 

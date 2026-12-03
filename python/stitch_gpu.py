@@ -1,4 +1,4 @@
-"""src_fast/stitch.py + GPU.  stitch.py 는 고치지 않고 함수만 바꾼다.
+"""python/stitch.py + GPU.  stitch.py 는 고치지 않고 함수만 바꾼다.
 
 GPU 로 돌릴 부분 (GPU_PARTS 환경 변수 또는 --gpu-parts, 기본 "render,dense")
   render : 출력 그림 합성(render.render_erp 의 가중 합)
@@ -10,7 +10,7 @@ GPU 로 돌릴 부분 (GPU_PARTS 환경 변수 또는 --gpu-parts, 기본 "rende
   - 필요한 것: cuda-python (pip install cuda-python).  커널은 weights/gpu/pano_sm{XY}.cubin, 없으면 첫 실행 때 NVRTC 로 만든다
     (Jetson 에서는 jetson/setup_gpu.sh 로 미리 만든다).
 
-usage: python src_fast/stitch_gpu.py --images DIR --out out.png [--gpu-parts render|render,dense]
+usage: python python/stitch_gpu.py --images DIR --out out.png [--gpu-parts render|render,dense]
 """
 import os
 import sys

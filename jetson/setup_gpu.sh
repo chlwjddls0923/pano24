@@ -1,5 +1,5 @@
 #!/bin/bash
-# Jetson: GPU 버전(src_fast/stitch_gpu.py)용 환경 추가 (선택. setup.sh 다음에 한 번).
+# Jetson: GPU 버전(python/stitch_gpu.py)용 환경 추가 (선택. setup.sh 다음에 한 번).
 # 이 스크립트 없이도 실행된다: cuda-python 이 없으면 시스템 CUDA 라이브러리를 직접 부르고, 커널은 첫 실행 때 컴파일한다.
 # 여기서는 cuda-python 을 설치하고 커널을 미리 컴파일해 weights/gpu/pano_sm*.cubin 으로 둔다.
 # 다른 파이썬 환경에 설치하려면 PY=.../python 을 준다.
@@ -13,4 +13,4 @@ MAJOR=${VER%%.*}
 $PY -m pip install -q "cuda-python==${MAJOR}.*"
 # 커널 컴파일러(NVRTC)가 시스템에 없으면 같은 버전의 pip 패키지를 쓴다
 ldconfig -p | grep -q "libnvrtc.so.${MAJOR}" || $PY -m pip install -q "nvidia-cuda-nvrtc-cu${MAJOR}==${VER}.*"
-$PY src_fast/render_gpu.py --build
+$PY python/render_gpu.py --build

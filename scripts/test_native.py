@@ -1,6 +1,6 @@
 """C(native.c)와 numpy 함수에 같은 입력을 넣어 비교한다. usage: python scripts/test_native.py [반복 수]"""
 import os, sys
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src_fast"))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "python"))
 import numpy as np
 from concurrent.futures import ThreadPoolExecutor
 import native, register as rg, stitch as st
