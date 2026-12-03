@@ -49,9 +49,11 @@ class DenseGPU:
             for p, a in zip(d, (rays, col, ok)):
                 self.g._h2d(p, a)
             tgt._gpu = d
-            cu, ctx = self.g.cu, self.g.ctx
+            cu, ctx, g = self.g.cu, self.g.ctx, self.g
             def free(ptrs=d):
                 try:
+                    if g.closed:                # the context was given back after the render: nothing left to free
+                        return
                     cu.cuCtxSetCurrent(ctx)
                     for q in ptrs:
                         cu.cuMemFree(q)

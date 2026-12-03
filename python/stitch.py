@@ -304,7 +304,7 @@ def run(images_dir, out_path, cfg, dump=None):
     log(f"{n} photos loaded")
     # the photos are prepared for blending in the background once matching is done (the pose steps that
     # follow run on one core); features come from the uint8 photos
-    prep_pool = ThreadPoolExecutor(max(cfg["threads"] - 1, 1)); prep_f = []
+    prep_pool = ThreadPoolExecutor(max(cfg["prep_threads"], 1)); prep_f = []
     def after_match():
         for h in HOOKS["after_match"]:
             try:
@@ -484,6 +484,7 @@ CFG = dict(
     match_nmax=1000, match_first=500, match_redo_deg=75.0,
     # uint8 descriptors and one threaded C call for all pairs (False: float similarity matrices, as before)
     match_u8=True,
+    prep_threads=3,                 # background preparation of the photos for blending (while the poses are computed)
     hfov_grid=[72, 73, 74, 75, 76, 77], ransac_px=2.5, ransac_iters=400, min_inliers=8,
     min_tree_edge=12, tree_consistency_deg=4.0, max_slot_dist_deg=10.5,
     guided=[(3.0, 0.75), (1.5, 0.7)], huber_px=1.5,
