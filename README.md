@@ -30,10 +30,21 @@ mamba run -n pano python /home/team5/pano24_c/python/stitch_gpu.py --images /hom
 
 ```
 환경 이름: pano
-실행 명령: mamba run -n pano python /home/team5/pano24_c/python/stitch_gpu.py --images {images} --out {out}
+실행 명령 (추천): /home/team5/miniforge3/envs/pano/bin/python /home/team5/pano24_c/python/stitch_gpu.py --images {images} --out {out}
+실행 명령 (수업 예시 형식): mamba run -n pano python /home/team5/pano24_c/python/stitch_gpu.py --images {images} --out {out}
 ```
 
 `{images}`와 `{out}`은 그대로 제출한다. 평가 도구(`run_eval.py`)가 세트마다 평가 사진 폴더와 결과 파일 경로로 바꿔 넣는다. 직접 실행할 때 중괄호를 그대로 두면 동작하지 않는다.
+
+두 명령의 결과 이미지는 같다. 수업용 Jetson에서 공식 도구로 훈련 10세트를 잰 결과:
+
+| 실행한 셸 | 추천 명령 | 수업 예시 형식 |
+|---|---|---|
+| conda 설정이 없는 셸 (스크립트 등) | 10/10 성공, 3.56초 | **0/10 실패** (`mamba: not found`) |
+| 로그인한 터미널 | 10/10 성공, 3.58초 | 10/10 성공, 3.71초 |
+| 평가자가 `mamba run -n pano`로 감싸 실행 | 10/10 성공, 3.61초 | 시험 안 함 |
+
+추천 명령은 `pano` 환경의 파이썬을 직접 가리켜 `mamba`가 없어도 실행되고, `mamba run`을 거치지 않아 약 0.13초 빠르다.
 
 ### 다른 장치에 새로 설치할 때 (Mac, 다른 Jetson)
 
