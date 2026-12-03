@@ -505,7 +505,7 @@ def run(images_dir, out_path, cfg, dump=None):
 
 
 CFG = dict(
-    sift_contrast=0.012, sift_nmax=4000, ratio=0.82,
+    sift_contrast=0.012, sift_nmax=2500, ratio=0.82,   # 2500 strongest features a photo (4000 before: same quality on 110 sets, less to describe and match)
     # first matching pass with the strongest match_first features of every photo; photos it leaves unconnected and
     # pairs that look in overlapping directions (< match_redo_deg apart) without a verified match are matched
     # again with match_nmax features.  match_first=0: one pass with match_nmax for all pairs (previous behaviour)
