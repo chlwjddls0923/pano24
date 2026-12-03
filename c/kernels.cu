@@ -15,7 +15,7 @@ __device__ __forceinline__ void cubic_w(float x, float* c) {   // cv2 interpolat
 
 extern "C" __global__ void render_acc(
     const unsigned char* __restrict__ img,    // (n, H, W, 3) uint8 BGR
-    const float* __restrict__ clip,           // (n, H, W, 3) 0/1
+    const unsigned char* __restrict__ clip,   // (n, H, W, 3) 0/1 (bytes: a quarter of the memory traffic of floats, same values)
     const float* __restrict__ ivig,           // (H, W) 1 / vignetting
     const float* __restrict__ wtab,           // (H, W) blend weight
     const float* __restrict__ R,              // (m, 9) row-major, photos in idx order
@@ -55,7 +55,7 @@ extern "C" __global__ void render_acc(
                 float fx = (X & (TAB - 1)) * (1.f / TAB), fy = (Y & (TAB - 1)) * (1.f / TAB);
                 int p = pid[k];
                 const unsigned char* I = img + (size_t)p * Hi * Wi * 3;
-                const float* C = clip + (size_t)p * Hi * Wi * 3;
+                const unsigned char* C = clip + (size_t)p * Hi * Wi * 3;
                 // colour: bicubic of (u8 / vig) / gain
                 float wx[4], wy[4]; cubic_w(fx, wx); cubic_w(fy, wy);
                 float col[3] = {0, 0, 0};
@@ -77,8 +77,8 @@ extern "C" __global__ void render_acc(
                 float w = fmaxf(wt, 1e-4f) * gw[k];
                 ac += 1.f;
                 for (int ch = 0; ch < 3; ch++) {
-                    float cm = w00 * C[((size_t)iy * Wi + ix) * 3 + ch] + w01 * C[((size_t)iy * Wi + x1) * 3 + ch]
-                             + w10 * C[((size_t)y1 * Wi + ix) * 3 + ch] + w11 * C[((size_t)y1 * Wi + x1) * 3 + ch];
+                    float cm = w00 * (float)C[((size_t)iy * Wi + ix) * 3 + ch] + w01 * (float)C[((size_t)iy * Wi + x1) * 3 + ch]
+                             + w10 * (float)C[((size_t)y1 * Wi + ix) * 3 + ch] + w11 * (float)C[((size_t)y1 * Wi + x1) * 3 + ch];
                     float wv = cm < 0.01f ? w : 0.f;
                     an[ch] += col[ch] * wv; ad[ch] += wv;
                     if (cm > 0.5f) al[ch] = fmaxf(al[ch], col[ch]);

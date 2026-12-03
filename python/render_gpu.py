@@ -157,7 +157,7 @@ class GPURender:
             t = time.time()
             self.n = n = len(imgs_u8)
             px = H_IMG * W_IMG
-            self.d_img = self._alloc(n * px * 3); self.d_clip = self._alloc(n * px * 3 * 4)
+            self.d_img = self._alloc(n * px * 3); self.d_clip = self._alloc(n * px * 3)
             self.d_vig = self._alloc(px * 4); self.d_wtab = self._alloc(px * 4)
             ker = np.ones((rd.CLIP_DILATE, rd.CLIP_DILATE), np.uint8)
             for i in range(n):
@@ -166,8 +166,8 @@ class GPURender:
                 c = (im >= rd.CLIP_LEVEL).astype(np.uint8)
                 if rd.CLIP_DILATE > 1:
                     c = cv2.dilate(c, ker)
-                c = np.ascontiguousarray(c, np.float32)
-                _ck(self.cu.cuMemcpyHtoD(int(self.d_clip) + i * px * 12, c.ctypes.data, c.nbytes))
+                c = np.ascontiguousarray(c, np.uint8)
+                _ck(self.cu.cuMemcpyHtoD(int(self.d_clip) + i * px * 3, c.ctypes.data, c.nbytes))
             self._h2d(self.d_vig, np.float32(1.0) / rd.VIG.astype(np.float32))
             self.t["gpu_upload_s"] = time.time() - t
         except Exception as e:
