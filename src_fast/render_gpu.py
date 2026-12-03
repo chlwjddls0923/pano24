@@ -212,20 +212,28 @@ def _ck(r):
 
 
 def build_cubin(out_path, arch):
-    """NVRTC 로 cubin 을 만든다. Jetson 에서는 setup 때 한 번(엔진 빌드처럼)."""
-    from cuda.bindings import nvrtc
+    """NVRTC 로 cubin 을 만든다. Jetson 에서는 setup 때 한 번(엔진 빌드처럼). cuda-python 이 없으면 시스템 libnvrtc 를 직접 부른다."""
     src = _src().encode()
-    prog = _ck(nvrtc.nvrtcCreateProgram(src, b"pano_gpu.cu", 0, [], []))
     opts = [f"--gpu-architecture=sm_{arch}".encode(), b"--std=c++14"]
-    r = nvrtc.nvrtcCompileProgram(prog, len(opts), opts)
-    if int(r[0]) != 0:
-        n = _ck(nvrtc.nvrtcGetProgramLogSize(prog)); log = b" " * n
-        nvrtc.nvrtcGetProgramLog(prog, log)
-        raise RuntimeError(log.decode())
-    n = _ck(nvrtc.nvrtcGetCUBINSize(prog)); buf = b" " * n
-    _ck(nvrtc.nvrtcGetCUBIN(prog, buf))
-    os.makedirs(os.path.dirname(out_path), exist_ok=True)
-    open(out_path, "wb").write(buf)
+    try:
+        from cuda.bindings import nvrtc
+    except ImportError:
+        import cuda_ctypes
+        buf = cuda_ctypes.compile_cubin(src, b"pano_gpu.cu", opts)
+    else:
+        prog = _ck(nvrtc.nvrtcCreateProgram(src, b"pano_gpu.cu", 0, [], []))
+        r = nvrtc.nvrtcCompileProgram(prog, len(opts), opts)
+        if int(r[0]) != 0:
+            n = _ck(nvrtc.nvrtcGetProgramLogSize(prog)); log = b" " * n
+            nvrtc.nvrtcGetProgramLog(prog, log)
+            raise RuntimeError(log.decode())
+        n = _ck(nvrtc.nvrtcGetCUBINSize(prog)); buf = b" " * n
+        _ck(nvrtc.nvrtcGetCUBIN(prog, buf))
+    try:
+        os.makedirs(os.path.dirname(out_path), exist_ok=True)
+        open(out_path, "wb").write(buf)
+    except OSError:
+        pass                                    # read-only folder: use the kernel from memory, compile again next run
     return buf
 
 
@@ -246,7 +254,10 @@ class GPURender:
     def _init(self):
         try:
             t0 = time.time()
-            from cuda.bindings import driver as cu
+            try:
+                from cuda.bindings import driver as cu
+            except ImportError:                 # no cuda-python: the same driver calls through ctypes
+                import cuda_ctypes as cu
             self.cu = cu
             _ck(cu.cuInit(0))
             dev = _ck(cu.cuDeviceGet(0))

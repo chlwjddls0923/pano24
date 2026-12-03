@@ -2,7 +2,7 @@
 import numpy as np
 import cv2
 from concurrent.futures import ThreadPoolExecutor
-from threadpoolctl import threadpool_limits
+from blas_threads import threadpool_limits
 import threading
 from geom import *
 

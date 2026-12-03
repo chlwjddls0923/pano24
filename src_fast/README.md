@@ -1,7 +1,8 @@
 # src_fast: 속도 개선판
 
 `src/`(기준 버전)는 그대로 두고, 같은 방법(SIFT → 회전 추정 → 패턴 맞춤 → 직접 정렬 → 합성)을 더 빠르게 돌린다.
-GPU는 AI 모델이 아니라 같은 수식을 계산하는 데 쓴다(torch 없이 `cuda-python`으로 CUDA 커널 직접 호출).
+GPU는 AI 모델이 아니라 같은 수식을 계산하는 데 쓴다(torch 없이 CUDA 커널 직접 호출).
+numpy, scipy, opencv 만 있으면 설치 없이 실행된다(아래 "실행").
 
 ## 결과
 
@@ -19,6 +20,8 @@ v4는 두 번 재서 둘 다 4.38초였다. 처음 보는 장면(같은 장치, 
 | 데이터 | 기준 | v3 | v4 |
 |---|---|---|---|
 | Poly Haven 실사 30세트 | 11.52초 / 97.15 | 8.85초 / 97.15 | **4.55초 / 97.16** |
+| Matterport3D 40세트 | 13.5초 / 98.29 | - | **4.86초 / 98.29** |
+| Structured3D 100세트 | 13.8초 / 85.48 | - | **4.66초 / 85.48** |
 | 무늬 적은 방 5세트(Structured3D) | 75.1초 / 95.59 | 32.1초 / 95.59 | **6.6초 / 95.60** |
 
 랩 Jetson(25W)에서는 훈련 10세트 13.5초 → 9.9초 → 5.3초, 무늬 적은 방 95.8초 → 35.6초 → 8.1초다.
@@ -50,7 +53,7 @@ Jetson에서 함수별 시간을 재서(`scripts/dev_profile_fast.py`) 큰 것�
 | `refine_method="pattern"`, `refine_step=0.24` | 직접 정렬 정밀 맞춤을 Powell(평가마다 GPU 호출 1번) 대신 26방향 묶음 탐색(한 회에 호출 1번)으로 | 무늬 없는 사진당 −0.4초 이상 | 직접 정렬 53세트 −0.04 ~ +0.18 |
 | `dense_fine_span=1.0` | 거친 탐색 뒤 재탐색 범위 ±2° → ±1° | 무늬 적은 방 10.4 → 6.6초 | 위와 합쳐 53세트 −0.04 ~ +0.19 |
 
-세 설정을 모두 켠 기본값: 180세트 평균 +0.001, 최소 −0.08, 최대 +0.19, 오류 0 (Mac CPU 경로). GPU 경로는 수업용 Jetson에서 위 표의 45세트로 확인했다.
+세 설정을 모두 켠 기본값: 180세트 평균 +0.001, 최소 −0.08, 최대 +0.19, 오류 0 (Mac CPU 경로). GPU 경로는 수업용 Jetson에서 위 표의 180세트로 확인했다.
 
 **시험하고 버린 것.**
 - SIFT를 절반 해상도로: 1.6 → 0.4초지만 품질 98.75 → 98.67, 직접 정렬로 넘어가는 사진 7 → 19장
@@ -65,27 +68,34 @@ GPU를 못 쓰면 그 부분만 CPU로 계산한다. 일부러 오류를 넣어 
 
 | 상황 | 동작 | 시간(랩 Jetson 25W, t04) |
 |---|---|---|
-| `cuda-python`·GPU 없음, 커널 준비 실패 | 전부 CPU | 11.3초 |
+| GPU·CUDA 라이브러리 없음, 커널 준비 실패 | 전부 CPU | 11.3초 (수업용 Jetson 훈련 평균 7.4초) |
 | 직접 정렬 도중 GPU 오류 | 남은 평가를 CPU로 | 7.4초 |
 | 합성 도중 GPU 오류 | CPU로 합성 | 7.5초 |
 
 ## 실행
 
 ```bash
-bash jetson/setup.sh          # numpy, scipy, opencv, threadpoolctl
-bash jetson/setup_gpu.sh      # 장치의 CUDA 버전에 맞는 cuda-python 설치 + 커널 컴파일 (한 번)
-.venv/bin/python src_fast/stitch_gpu.py --images DIR --out out.png
-ENTRY=src_fast/stitch_gpu.py bash jetson/bench.sh runs/v4      # 세트별 시간 측정
+python src_fast/stitch_gpu.py --images DIR --out out.png       # 설치 없이: numpy, scipy, opencv 만 있으면 된다
+ENTRY=src_fast/stitch_gpu.py bash jetson/bench.sh runs/v4      # 세트별 시간 측정 (.venv 필요)
 ```
 
-- 커널은 `weights/gpu/pano_sm87_<소스 해시>.cubin`으로 저장된다. 없으면 첫 실행 때 컴파일하느라 약 1~2초 더 걸리므로, 평가할 장치에서 `setup_gpu.sh`를 미리 돌려 둔다.
-- 수업용 Jetson의 공용 `erp` 환경은 바꾸지 않는다. 그 환경으로 돌릴 때는 `pip install --target extra cuda-python threadpoolctl` 뒤 `PYTHONPATH=$PWD/extra`를 준다(평균 5.0초, 품질 98.75 확인).
+- **패키지가 없어도 된다.** `threadpoolctl`이 없으면 BLAS를 실행 내내 1스레드로 묶고(`blas_threads.py`), `cuda-python`이 없으면 시스템의 `libcuda`·`libnvrtc`를 ctypes로 직접 부른다(`cuda_ctypes.py`). 두 경우 모두 랩 Jetson에서 패키지가 있을 때와 출력이 파일 단위로 같았다.
+- **커널**은 첫 실행 때 자동으로 컴파일해 `weights/gpu/pano_sm87_<소스 해시>.cubin`으로 저장한다(약 0.6초. 짝짓기 뒤 남는 코어에서 하므로 미리 만들어 둔 경우와 전체 시간 차이가 보이지 않았다). 폴더에 쓸 수 없으면 저장만 건너뛴다.
+- **환경별 시간** (수업용 Jetson, 공식 `run_eval.py`, 훈련 10세트, 품질은 모두 98.75):
+
+| 파이썬 환경 | 평균 시간 | 비고 |
+|---|---|---|
+| 전용 venv (`jetson/setup.sh` + `jetson/setup_gpu.sh`) | 4.38초 | numpy 2.2.6, opencv 5.1.0, cuda-python |
+| 제공된 `erp` 환경 그대로 | 4.52 ~ 4.85초 (3회) | 첫 세트가 5.0~8.0초로 들쭉날쭉 |
+| 시스템 `python3` 그대로 | 6.4초 | 시스템 numpy 1.26의 BLAS가 느려 짝짓기가 0.7 → 2.7초 |
+| GPU를 못 쓸 때 | 7.4초 | 전부 CPU |
+
 - GPU 없이: `src_fast/stitch.py`(같은 설정, CPU만).
 
 **설정.** 결과가 달라지는 세 설정을 끄고 이전처럼 돌리려면:
 
 ```bash
-STITCH_SET="match_first=0;refine_method='powell';dense_fine_span=None" .venv/bin/python src_fast/stitch_gpu.py ...
+STITCH_SET="match_first=0;refine_method='powell';dense_fine_span=None" python src_fast/stitch_gpu.py ...
 ```
 
 ## 남은 시간 (수업용 Jetson, t03 약 4.1초)

@@ -1,7 +1,8 @@
 #!/bin/bash
-# Jetson: GPU 버전(src_fast/stitch_gpu.py) 실행 환경 추가 (setup.sh 다음에 한 번).
-# torch·CuPy 없이 cuda-python 만 쓴다. CUDA 커널은 이 장치에서 미리 컴파일해 weights/gpu/pano_sm*.cubin 으로 둔다
-# (평가 때 컴파일 시간이 들어가지 않게). 다른 파이썬 환경에 설치하려면 PY=.../python 을 준다.
+# Jetson: GPU 버전(src_fast/stitch_gpu.py)용 환경 추가 (선택. setup.sh 다음에 한 번).
+# 이 스크립트 없이도 실행된다: cuda-python 이 없으면 시스템 CUDA 라이브러리를 직접 부르고, 커널은 첫 실행 때 컴파일한다.
+# 여기서는 cuda-python 을 설치하고 커널을 미리 컴파일해 weights/gpu/pano_sm*.cubin 으로 둔다.
+# 다른 파이썬 환경에 설치하려면 PY=.../python 을 준다.
 set -e
 cd "$(dirname "$0")/.."
 PY=${PY:-.venv/bin/python}

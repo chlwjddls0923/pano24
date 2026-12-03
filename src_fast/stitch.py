@@ -22,7 +22,9 @@ import os
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from threadpoolctl import threadpool_limits
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from blas_threads import threadpool_limits      # before numpy: see blas_threads.py
 
 import numpy as np
 import cv2

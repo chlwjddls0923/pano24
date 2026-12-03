@@ -17,6 +17,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import blas_threads       # noqa: E402,F401  first: decides the BLAS threads before numpy is imported
 import render_gpu as rg   # noqa: E402
 import dense_gpu as dg    # noqa: E402
 

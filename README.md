@@ -5,33 +5,41 @@
 
 ## 결과
 
-훈련 10세트 기준(2026-12-03, v3n). 시간은 수업용 Jetson(MAXN SUPER)에서 제공된 `run_eval.py`로, 품질은 제공된 `score.py`로 측정했다.
+훈련 10세트 기준(2026-12-03, `src_fast` v4). 시간은 수업용 Jetson(MAXN SUPER)에서 제공된 `run_eval.py`로, 품질은 제공된 `score.py`로 측정했다.
 
 | 항목 | 결과 |
 |---|---|
 | 품질 점수 | **98.75** / 100 (PSNR 약 42 dB → 50점 만점, LPIPS 약 0.012 → 48.8점) |
-| Jetson 실행 시간 | **평균 11.0초**, 최장 17.1초 (25W 모드 랩 Jetson에서는 평균 13.4초) |
+| Jetson 실행 시간 | **평균 4.38초**, 최장 5.3초 (25W 모드 랩 Jetson에서는 평균 5.3초) |
 | 사진 배치 | 10세트 모두 24장 전부 제자리 배치 |
 | 기울기 | 최대 약 1°(0점 기준 5°) |
-| 메모리·온도 | 최대 약 1.5 GB(Mac에서 초기 버전 t01로 측정), 검증 세트 포함 측정 중 최고 55°C |
+| 메모리·온도 | 프로세스 최대 약 2.3 GB(랩 Jetson에서 측정), 검증 세트 포함 측정 중 최고 52°C |
 
-처음 보는 장면에서도 시험했다. 아래는 Mac에서 정답 포즈로 렌더한 결과와 비교한 값이다.
+같은 장치에서 버전별로 잰 값이다.
+
+| 버전 | 평균 시간 | 최장 | 품질 |
+|---|---|---|---|
+| 기준 `src/` (CPU만) | 11.01초 | 17.1초 | 98.75 |
+| `src_fast` v3 (GPU 합성·직접 정렬) | 8.24초 | 10.9초 | 98.74 |
+| **`src_fast` v4** | **4.38초** | 5.3초 | **98.75** |
+
+처음 보는 장면에서도 시험했다. 수업용 Jetson에서 v4로 돌린 결과다(`jetson/bench.sh`). 모두 24장 배치, 오류·시간 초과 0.
+
+| 데이터 | 세트 | 평균 품질 | 최저 품질 | 평균 시간 | 최장 시간 |
+|---|---|---|---|---|---|
+| Matterport3D | 40 | 98.29 | 97.31 | 4.9초 | 6.4초 |
+| Poly Haven | 30 | 97.16 | 89.31 | 4.6초 | 6.0초 |
+| Structured3D | 100 | 85.48 | 64.74 | 4.7초 | 8.6초(무늬 적은 방) |
+
+Structured3D는 원본 해상도가 낮아 정답 포즈로 렌더해도 평균 86.04점이다. 세트별 값은 [benchmarks/](benchmarks/)에 있다.
+
+기준 버전을 Mac에서 정답 포즈 렌더와 비교한 값이다. v4는 같은 180세트(훈련 10 포함)에서 기준과 세트별로 −0.08 ~ +0.19점 차이였다.
 
 | 검증 데이터 | 세트 | 결과 |
 |---|---|---|
 | Structured3D(합성 실내, 1024×512) | 100 | 모두 24장 배치, 기울기 최대 1.7°, 정답 포즈 렌더 대비 손실 평균 0.55점·최대 0.99점 |
 | Poly Haven(실사 실내, 8K → 6144×3072) | 30 | 모두 24장 배치, 기울기 최대 1.5°, 평균 97.16점(정답 포즈 렌더 98.91). 사진 포즈 오차는 0.005° 이내이고, 손실은 전체 좌표계가 0.5° 안팎 틀어져 채점기 회전 재샘플링에서 흐려지는 데서 옴 |
 | Matterport3D(실제 집·사무실, 스카이박스 → 4096×2048) | 40 | 모두 24장 배치, 기울기 최대 1.5°, 평균 98.29점(최저 97.31, 정답 포즈 렌더 99.05) |
-
-수업용 Jetson(MAXN SUPER)에서 같은 검증 세트를 돌린 결과다. 시간은 `jetson/bench.sh`로 쟀다. 모두 24장 배치, 오류·시간 초과 0.
-
-| 데이터 | 세트 | 평균 품질 | 최저 품질 | 평균 시간 | 최장 시간 |
-|---|---|---|---|---|---|
-| Matterport3D | 40 | 98.29 | 97.31 | 13.5초 | 34.6초 |
-| Poly Haven | 30 | 97.15 | 89.30 | 11.5초 | 24.9초 |
-| Structured3D | 100 | 85.48 | 64.77 | 13.8초 | 106.7초(무늬 적은 방) |
-
-Structured3D는 원본 해상도가 낮아 정답 포즈로 렌더해도 평균 86.04점이다. 세트별 값은 [benchmarks/class_jetson_2026-12-03.csv](benchmarks/class_jetson_2026-12-03.csv)에 있다.
 
 ## 과제와 어려운 점
 
@@ -50,6 +58,7 @@ Structured3D는 원본 해상도가 낮아 정답 포즈로 렌더해도 평균 
 ## 방법
 
 AI 모델 없이 고전 컴퓨터 비전 알고리즘만 쓴다. 품질은 이미 상한 근처(정답 포즈로 렌더해도 98.7~99.0)라 모델로 얻을 여지가 작고, 모델 로딩 시간도 측정에 포함되기 때문이다.
+GPU는 같은 수식을 빨리 계산하는 데만 쓴다(5단계의 후보 평가와 6단계의 합성, CUDA 커널 직접 호출). `src/`가 기준 버전이고, 제출용은 같은 방법을 가속한 `src_fast/`다(자세한 내용은 [src_fast/README.md](src_fast/README.md)).
 
 | 단계 | 하는 일 | 파일 |
 |---|---|---|
@@ -63,6 +72,7 @@ AI 모델 없이 고전 컴퓨터 비전 알고리즘만 쓴다. 품질은 이�
 안전장치도 있다.
 - **시간 예산:** 240초가 다가오면 다듬기 단계를 건너뛰고 바로 렌더한다.
 - **오류 대비:** 처리 중 예외가 나면 사진 평균 색으로 채운 2048×1024 대체 이미지를 저장한다.
+- **GPU 대비:** GPU를 못 쓰거나 도중에 오류가 나면 그 부분만 CPU로 계산한다(품질 동일, 시간만 늘어남).
 
 ## 개선 과정 (Jetson 25W, 훈련 10세트)
 
@@ -74,32 +84,47 @@ AI 모델 없이 고전 컴퓨터 비전 알고리즘만 쓴다. 품질은 이�
 | v3f | 29.1초 | 0 | 98.75 | 패턴 맞춤 재사용, 렌더는 사진이 닿는 열만 계산 |
 | v3i | 17.0초 | 0 | 98.75 | 6코어 병렬화(행렬 라이브러리 스레드 과점유 해결 포함) |
 | v3l | 15.0초 | 0 | 98.75 | 무늬 없는 사진을 확실한 것부터 묶어 배치, 겹치는 사진 없는 자리는 탐색 생략 |
-| **v3n** | **13.4초** | 0 | **98.75** | 비네팅 보정 병렬화, 피라미드는 필요할 때만 생성, 렌더 가중치 미리 계산 |
+| v3n | 13.4초 | 0 | 98.75 | 비네팅 보정 병렬화, 피라미드는 필요할 때만 생성, 렌더 가중치 미리 계산. 여기까지가 `src/` |
+| fast v3 | 9.9초 | 0 | 98.74 | `src_fast`: 합성과 직접 정렬 후보 평가를 GPU로, 남은 순차 계산을 6스레드로 |
+| **fast v4** | **5.3초** | 0 | **98.75** | 함수별 실측으로 낭비 제거(합성 뒤처리, 쌍 검증 묶음 처리, GPU 커널 단정밀도), 짝짓기 단계화, 직접 정렬 정밀 맞춤을 묶음 탐색으로 |
 
 출력이 같아야 하는 변경은 픽셀 단위로 비교했고, 출력이 달라지는 변경은 훈련 세트 품질 점수로 확인한 뒤 반영했다.
-최종 버전(v3n)은 수업용 Jetson(MAXN SUPER)에서 평균 11.0초다.
+최종 버전(fast v4)은 수업용 Jetson(MAXN SUPER)에서 평균 4.38초다. 결과가 달라지는 변경은 검증 180세트에서 세트별로 비교했다.
 
 ## 실행
 
 ```bash
-# Mac
-python3.10 -m venv .venv && .venv/bin/pip install numpy scipy opencv-python threadpoolctl scikit-image torch lpips
-.venv/bin/python src/stitch.py --images data/train/sets/t01/public/images --out runs/t01.png
-scripts/run_sets.sh runs/mac                # 훈련 10세트 실행 + 채점(score.py 필요)
+# Jetson: 설치 없이 바로 실행 (numpy, scipy, opencv 가 있는 파이썬이면 된다)
+python src_fast/stitch_gpu.py --images data/train/sets/t01/public/images --out runs/t01.png
+
+# Jetson: 공식 측정 (같은 계정에서 측정 중 새로 생긴 프로세스를 모두 종료하므로 다른 접속이 없을 때 실행)
+python3 data/challenge/run_eval.py --sets data/train/sets --out runs/official \
+    --cmd "python $PWD/src_fast/stitch_gpu.py --images {images} --out {out}"
 ```
+
+- `threadpoolctl`, `cuda-python` 은 없어도 된다. GPU 는 시스템의 CUDA 라이브러리를 직접 부르고, 커널은 첫 실행 때 자동으로 컴파일해 `weights/gpu/`에 저장한다(약 0.6초. 다른 계산과 겹쳐 돌아서, 미리 만들어 둔 경우와 전체 시간 차이가 보이지 않았다).
+- 수업용 Jetson 에서 훈련 10세트를 공식 도구로 잰 값(품질은 모두 98.75):
+
+| 파이썬 환경 | 평균 시간 |
+|---|---|
+| 전용 venv (`jetson/setup.sh` + `jetson/setup_gpu.sh`) | 4.38초 |
+| 제공된 `erp` 환경 그대로 (`conda activate erp`) | 4.5 ~ 4.9초 |
+| 시스템 `python3` 그대로 | 6.4초 (시스템 numpy 의 행렬 연산이 느림) |
+| GPU 를 못 쓸 때 (CPU 로 계산) | 7.4초 |
 
 ```bash
-# Jetson (공식 측정. 같은 계정에서 측정 중 새로 생긴 프로세스를 모두 종료하므로 다른 접속이 없을 때 실행)
-python3 -m venv .venv && .venv/bin/pip install numpy==2.2.6 scipy==1.15.3 opencv-python-headless threadpoolctl
-python3 data/challenge/run_eval.py --sets data/train/sets --out runs/official \
-    --cmd "$PWD/.venv/bin/python $PWD/src/stitch.py --images {images} --out {out}"
+# Mac (개발·채점용, CPU 만)
+python3.10 -m venv .venv && .venv/bin/pip install numpy scipy opencv-python threadpoolctl scikit-image torch lpips
+.venv/bin/python src_fast/stitch.py --images data/train/sets/t01/public/images --out runs/t01.png
+scripts/run_sets.sh runs/mac                # 기준 버전(src/)으로 훈련 10세트 실행 + 채점(score.py 필요)
 ```
 
-측정한 환경: JetPack 7.2.1, Ubuntu 24.04, Python 3.12.3, OpenCV 5.1.0. 온도까지 기록하는 개발용 측정은 [jetson/README.md](jetson/README.md) 참고.
+측정한 환경: JetPack 7.2.1, Ubuntu 24.04, Python 3.12, OpenCV 5.1.0. 온도까지 기록하는 개발용 측정은 [jetson/README.md](jetson/README.md) 참고. 기준 버전 `src/stitch.py` 는 `threadpoolctl` 이 있어야 실행된다.
 
 ## 남은 한계
 
-- **무늬 적은 방이 느리다.** 특징점으로 붙는 사진이 적으면 직접 정렬이 길어져 세트당 58~107초가 걸린다(수업용 Jetson, 5세트).
+- **무늬 적은 방은 직접 정렬에 기댄다.** 특징점으로 붙는 사진이 적은 방(검증 5세트)은 6~9초로 다른 세트보다 느리다. 무늬 없는 사진은 위치가 덜 정확하다(Poly Haven 한 세트의 바닥 사진에서 정답과 0.4~0.8° 차이).
+- **남은 시간의 3분의 1은 SIFT다(세트당 약 1.5초).** 절반 해상도나 층 수 축소는 빨라지지만 품질이 떨어지거나 직접 정렬로 넘어가는 사진이 늘어 쓰지 않았다.
 - **전체 방향이 0.5° 안팎 틀어진다.** 손떨림이 섞인 촬영 패턴으로 수평을 정하기 때문이다. 채점기가 회전을 맞추며 다시 샘플링할 때 흐려져, 무늬가 촘촘한 장면에서 점수를 잃는다(Poly Haven 평균 1.75점, 최대 9.45점). 수직선 수평 보정과 약한 샤프닝은 효과가 없었다.
 - **설정은 훈련 세트와 촬영 시뮬레이션에 맞춰져 있다.** 비네팅 식, 촬영 패턴, 화각 범위는 제공된 `make_set.py`의 값을 쓴다. 다른 방식으로 찍은 사진에는 맞지 않을 수 있다.
 - **비공개 평가 세트 점수와 속도 점수는 알 수 없다.** 속도 점수는 가장 빠른 팀의 시간에 따라 정해진다.
@@ -108,7 +133,8 @@ python3 data/challenge/run_eval.py --sets data/train/sets --out runs/official \
 
 | 경로 | 내용 | 커밋 |
 |---|---|---|
-| `src/` | 스티칭 코드. 진입점 `stitch.py`, 설정은 `CFG` | O |
+| `src_fast/` | 제출용 가속판. 진입점 `stitch_gpu.py`(GPU 사용, 없으면 CPU) 또는 `stitch.py`(CPU만), 설정은 `stitch.py`의 `CFG` | O |
+| `src/` | 기준 버전(CPU만). 진입점 `stitch.py` | O |
 | `scripts/` | 세트 실행·채점(`run_sets.sh`, `score_run.py`), 검증 세트 생성(`make_val_sets.py`, `skybox_to_erp.py`), 정답 포즈 비교(`dev_oracle.py`, `compare_oracle.py`, 진단 전용) | O |
 | `jetson/` | Jetson 전송·환경·측정·온도 기록 | O |
 | `benchmarks/` | 세트별 시간·품질 기록(CSV, 이미지 없음) | O |
