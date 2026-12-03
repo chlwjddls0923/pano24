@@ -20,10 +20,10 @@ bash run.sh
 
 - 세트가 더 있으면 `data/t02/`처럼 폴더를 만들어 사진을 넣는다. `bash run.sh`가 사진이 든 폴더를 모두 실행한다.
 - `conda activate pano`를 빼면 시스템 파이썬으로 돌아 느려진다(약 6.4초).
-- 명령 한 줄로 직접 실행할 때 (경로를 직접 적는다):
+- 명령 한 줄로 직접 실행할 때 (경로를 직접 적는다. `conda activate` 없이 바로 실행된다):
 
 ```bash
-mamba run -n pano python /home/team5/pano24_c/python/stitch_gpu.py --images /home/team5/pano24_c/data/t01 --out /home/team5/pano24_c/results/t01.png
+/home/team5/miniforge3/envs/pano/bin/python /home/team5/pano24_c/python/stitch_gpu.py --images /home/team5/pano24_c/data/t01 --out /home/team5/pano24_c/results/t01.png
 ```
 
 ### 평가 제출용
