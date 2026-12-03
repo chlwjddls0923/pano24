@@ -27,3 +27,8 @@ def apply():
 
 
 apply()
+if os.environ.get("PANO_GC", "0") == "0":
+    # the run lasts a few seconds and builds no reference cycles worth collecting: the collector only costs time
+    # (measured on the Jetson: about 0.015 s a run).  PANO_GC=1 leaves it on.
+    import gc
+    gc.disable()
