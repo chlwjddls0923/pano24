@@ -4,11 +4,24 @@
 
 ## 실행 (Mac, Jetson)
 
+**1. 받기**
+
 ```bash
-git clone https://github.com/chlwjddls0923/pano24 && cd pano24
-bash setup.sh                          # 처음 한 번 (파이썬 3.10~3.13, gcc 또는 clang 필요)
-bash run.sh 사진폴더 결과.png          # 세트 하나
-bash run.sh                            # data/ 아래 모든 세트 → results/
+git clone https://github.com/chlwjddls0923/pano24
+cd pano24
+```
+
+**2. 준비: 처음 한 번만** (인터넷, 파이썬 3.10~3.13, gcc 또는 clang 필요)
+
+```bash
+bash setup.sh
+```
+
+**3. 실행: 둘 중 하나**
+
+```bash
+bash run.sh                            # data/t01 ~ data/t10 에 사진을 넣고 한꺼번에 → results/t01.png ...
+bash run.sh 사진폴더 결과.png          # 한 세트만. 예: bash run.sh data/t01 t01.png
 ```
 
 - 사진 넣는 법: [data/README.md](data/README.md). 다른 경로는 `DATA=/경로/sets bash run.sh`.
