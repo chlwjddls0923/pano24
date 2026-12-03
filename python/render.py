@@ -17,11 +17,23 @@ def dirs_cached(W, H):
     return _DIRS[(W, H)]
 
 
+_FP = {}
+
+
+def _footprint_rays(f):
+    """Camera rays of a 40 x 30 grid over the photo (the same for every photo of a set: kept per focal length)."""
+    f = float(f)
+    if f not in _FP:
+        xs = np.linspace(0, W_IMG - 1, 40); ys = np.linspace(0, H_IMG - 1, 30)
+        gx, gy = np.meshgrid(xs, ys)
+        _FP.clear()
+        _FP[f] = pix_to_bearing(np.stack([gx.ravel(), gy.ravel()], 1), f)
+    return _FP[f]
+
+
 def footprint_rows(R, f, H, margin_deg=2.0):
     """Row range of the ERP (height H) touched by a photo with rotation R."""
-    xs = np.linspace(0, W_IMG - 1, 40); ys = np.linspace(0, H_IMG - 1, 30)
-    gx, gy = np.meshgrid(xs, ys)
-    d = pix_to_bearing(np.stack([gx.ravel(), gy.ravel()], 1), f) @ R.T
+    d = _footprint_rays(f) @ R.T
     lat = np.degrees(np.arcsin(np.clip(d[:, 1], -1, 1)))
     lo, hi = lat.min() - margin_deg, lat.max() + margin_deg
     # a photo that contains a pole reaches +-90
@@ -38,9 +50,7 @@ def footprint_cols(R, f, W, margin_deg=2.0):
     The whole width if the photo contains a pole."""
     if _contains_dir(R, f, np.array([0, 1.0, 0])) or _contains_dir(R, f, np.array([0, -1.0, 0])):
         return [(0, W)]
-    xs = np.linspace(0, W_IMG - 1, 40); ys = np.linspace(0, H_IMG - 1, 30)
-    gx, gy = np.meshgrid(xs, ys)
-    d = pix_to_bearing(np.stack([gx.ravel(), gy.ravel()], 1), f) @ R.T
+    d = _footprint_rays(f) @ R.T
     lon = np.degrees(np.arctan2(d[:, 0], d[:, 2]))
     # smallest arc containing all longitudes: centre on the optical axis
     c = np.degrees(np.arctan2(R[0, 2], R[2, 2]))
