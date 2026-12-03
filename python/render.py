@@ -338,6 +338,18 @@ def finish(num_f, den_f, lb_f, cov_f, stats=None, threads=6):
                 m = kc[k].ravel()[idx[c]]                             # channel c unknown, channel k measured
                 if not m.any():
                     return None
+                if FILL_NATIVE and native.LIB is not None and H % 2 == 0 and W % 8 == 0:
+                    # the same mask, ratio and fill in C, without the full-size intermediate arrays
+                    kn = kc[c].view(np.uint8); kd = kc[k].view(np.uint8); num = oc[c]; den = oc[k]
+                    thr = float(0.85 * white[k])
+                    if native.LIB.ratio_count(ptr(den), ptr(kn), ptr(kd), H * W, thr) < 500:
+                        thr = 8.0
+                        if native.LIB.ratio_count(ptr(den), ptr(kn), ptr(kd), H * W, thr) < 100:
+                            return None
+                    rf = np.empty((H, W), np.float32)
+                    if not native.LIB.ratio_fill(ptr(num), ptr(den), ptr(kn), ptr(kd), H, W, thr, 0.5, ptr(rf)):
+                        ii = idx[c][m]
+                        return m, oc[k].ravel()[ii] * rf.ravel()[ii]
                 kk = kc[c] & kc[k]
                 # clipped pixels are bright: take the colour ratio from other bright pixels only
                 both = kk & (oc[k] > 0.85 * white[k])

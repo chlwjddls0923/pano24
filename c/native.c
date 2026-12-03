@@ -604,8 +604,48 @@ static void up2(const float *restrict in, int h, int w, float *restrict out, int
     }
 }
 
-/* val, wgt, out: H x W floats.  Returns 1 if the sizes do not halve evenly (the caller then uses the numpy code). */
-int pushpull_fill(const float *val, const float *wgt, int H, int W, double thr, float *out)
+typedef void (*level1_fn)(void *ctx, float *a, float *b, int h1, int w1, int W, int pad);
+typedef struct { const float *val, *wgt; } plain_ctx;
+
+static void level1_plain(void *ctx, float *A1, float *B1, int h1, int w1, int W, int pad)
+{
+    const plain_ctx *q = (const plain_ctx *)ctx;
+    for (int y = 0; y < h1; y++) {
+        const float *v0 = q->val + (size_t)(2 * y) * W, *v1 = v0 + W, *g0 = q->wgt + (size_t)(2 * y) * W, *g1 = g0 + W;
+        float *a = A1 + (size_t)y * w1, *b = B1 + (size_t)y * w1;
+        for (int x = 0; x < w1; x++) {
+            int s = 2 * x - pad; if (s < 0) s += W; else if (s >= W) s -= W;
+            a[x] = (v0[s] * g0[s] + v0[s + 1] * g0[s + 1] + v1[s] * g1[s] + v1[s + 1] * g1[s + 1]) * 0.25f;
+            b[x] = (g0[s] + g0[s + 1] + g1[s] + g1[s + 1]) * 0.25f;
+        }
+    }
+}
+
+/* the fill of one colour ratio (render.finish ratio_fill): value = num / max(den, 1e-3) where both channels are known
+ * and den is above thr, weight = that mask; built straight into the second pyramid level, no full-size arrays */
+typedef struct { const float *num, *den; const uint8_t *kn, *kd; double thr; } ratio_ctx;
+
+static void level1_ratio(void *ctx, float *A1, float *B1, int h1, int w1, int W, int pad)
+{
+    const ratio_ctx *q = (const ratio_ctx *)ctx;
+    for (int y = 0; y < h1; y++) {
+        float *a = A1 + (size_t)y * w1, *b = B1 + (size_t)y * w1;
+        for (int x = 0; x < w1; x++) {
+            int s = 2 * x - pad; if (s < 0) s += W; else if (s >= W) s -= W;
+            float v[4], g[4];
+            for (int t = 0; t < 4; t++) {
+                size_t k = (size_t)(2 * y + (t >> 1)) * W + s + (t & 1);
+                float d = q->den[k];
+                g[t] = (q->kn[k] && q->kd[k] && (double)d > q->thr) ? 1.f : 0.f;
+                v[t] = g[t] != 0.f ? q->num[k] / (d > 1e-3f ? d : 1e-3f) : 0.f;
+            }
+            a[x] = (v[0] * g[0] + v[1] * g[1] + v[2] * g[2] + v[3] * g[3]) * 0.25f;
+            b[x] = (g[0] + g[1] + g[2] + g[3]) * 0.25f;
+        }
+    }
+}
+
+static int pushpull_core(level1_fn build, void *ctx, int H, int W, double thr, float *out)
 {
     int pad = W / 4, Wp = W + 2 * pad, NL = 0, h = H, w = Wp;
     if (W % 4 || pad % 2) return 1;
@@ -620,17 +660,8 @@ int pushpull_fill(const float *val, const float *wgt, int H, int W, double thr, 
     float *cur = NULL, *up = NULL;
     if (ok) { cur = (float *)malloc(sizeof(float) * (size_t)(H / 2) * (Wp / 2)); up = (float *)malloc(sizeof(float) * (size_t)(H / 2) * (Wp / 2)); ok = cur && up; }
     if (ok) {
-        int h1 = H / 2, w1 = Wp / 2;
-        for (int y = 0; y < h1; y++) {
-            const float *v0 = val + (size_t)(2 * y) * W, *v1 = v0 + W, *g0 = wgt + (size_t)(2 * y) * W, *g1 = g0 + W;
-            float *a = A[1] + (size_t)y * w1, *b = B[1] + (size_t)y * w1;
-            for (int x = 0; x < w1; x++) {
-                int s = 2 * x - pad; if (s < 0) s += W; else if (s >= W) s -= W;
-                a[x] = (v0[s] * g0[s] + v0[s + 1] * g0[s + 1] + v1[s] * g1[s] + v1[s + 1] * g1[s + 1]) * 0.25f;
-                b[x] = (g0[s] + g0[s + 1] + g1[s] + g1[s + 1]) * 0.25f;
-            }
-        }
-        for (int l = 2; l <= NL; l++) {
+        build(ctx, A[1], B[1], H / 2, Wp / 2, W, pad);
+    for (int l = 2; l <= NL; l++) {
             int hl = H >> l, wl = Wp >> l, wq = wl * 2;
             for (int y = 0; y < hl; y++)
                 for (int x = 0; x < wl; x++) {
@@ -656,4 +687,25 @@ int pushpull_fill(const float *val, const float *wgt, int H, int W, double thr, 
     for (int l = 1; l <= NL; l++) { free(A[l]); free(B[l]); }
     free(cur); free(up);
     return !ok;
+}
+
+/* val, wgt, out: H x W floats.  Returns 1 if the sizes do not halve evenly (the caller then uses the numpy code). */
+int pushpull_fill(const float *val, const float *wgt, int H, int W, double thr, float *out)
+{
+    plain_ctx q = {val, wgt};
+    return pushpull_core(level1_plain, &q, H, W, thr, out);
+}
+
+/* number of pixels where both channels are known and den > thr */
+long ratio_count(const float *den, const uint8_t *kn, const uint8_t *kd, long n, double thr)
+{
+    long c = 0;
+    for (long k = 0; k < n; k++) c += (kn[k] && kd[k] && (double)den[k] > thr);
+    return c;
+}
+
+int ratio_fill(const float *num, const float *den, const uint8_t *kn, const uint8_t *kd, int H, int W, double mask_thr, double thr, float *out)
+{
+    ratio_ctx q = {num, den, kn, kd, mask_thr};
+    return pushpull_core(level1_ratio, &q, H, W, thr, out);
 }
