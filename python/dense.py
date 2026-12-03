@@ -64,7 +64,12 @@ def reference_view(pyr, s, Rv, fv, w, h, src, Rs, f, gains):
     """Render the gain-normalised photos `src` into a virtual pinhole view (cam->world Rv, focal fv)."""
     rays = view_rays(fv, w, h).reshape(-1, 3)
     num = np.zeros((h * w, 3), np.float32); den = np.zeros(h * w, np.float32)
+    # a photo can only appear in the view if its axis is within (half diagonal of the photo + of the view) of the
+    # view's axis: the others are skipped before any per-ray work (they would end in `not ok.any()` below)
+    reach = np.cos(min(np.pi, np.arctan(np.hypot(W_IMG, H_IMG) / 2.0 / f) + np.arctan(np.hypot(w, h) / 2.0 / fv) + np.radians(2.0)))
     for i in src:
+        if float(Rs[i][:, 2] @ Rv[:, 2]) < reach:
+            continue
         c = rays @ (Rs[i].T @ Rv).T.astype(np.float32)          # ray in camera i
         z = c[:, 2]
         ok = z > 0.05
