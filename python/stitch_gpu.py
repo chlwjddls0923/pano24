@@ -1,5 +1,5 @@
 # 직접 실행 예: mamba run -n pano python /home/team5/pano24_c/python/stitch_gpu.py --images /home/team5/pano24_c/data/t01 --out /home/team5/pano24_c/results/t01.png
-# 평가 제출 (추천): /home/team5/miniforge3/envs/pano/bin/python /home/team5/pano24_c/python/stitch_gpu.py --images {images} --out {out}
+# 직접 실행 (추천, conda activate 불필요): /home/team5/miniforge3/envs/pano/bin/python /home/team5/pano24_c/python/stitch_gpu.py --images /home/team5/pano24_c/data/t01 --out /home/team5/pano24_c/results/t01.png
 """python/stitch.py + GPU.  stitch.py 는 고치지 않고 함수만 바꾼다.
 
 GPU 로 돌릴 부분 (GPU_PARTS 환경 변수 또는 --gpu-parts, 기본 "render,dense")
