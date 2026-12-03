@@ -45,6 +45,48 @@ def match_desc(d1, d2, ratio=0.82):
     return _ratio_test(nn12, best12, sec12, nn21, best21, sec21, ratio)
 
 
+DESC_SCALE = 512         # uint8 descriptors: RootSIFT x 512 (its largest values are near 0.4)
+
+
+def quantize_desc(des):
+    return np.clip(np.rint(des * DESC_SCALE), 0, 255).astype(np.uint8)
+
+
+def match_pairs(du8, pairs, kk, ratio=0.82, threads=6):
+    """match_desc for many pairs in one C call, on uint8 descriptors (see native.c).  du8: per photo an (n, 128)
+    uint8 array, strongest feature first; the first kk rows of every photo are used.  Returns one (k, 2) index
+    array per pair, or None if the library cannot do it (the caller then uses match_desc)."""
+    if native.LIB is None or not len(pairs):
+        return None
+    cnt = np.array([min(len(d), kk) for d in du8], np.int32)
+    off = np.zeros(len(du8), np.int32); off[1:] = np.cumsum(cnt)[:-1]
+    desc = np.ascontiguousarray(np.concatenate([d[:c] for d, c in zip(du8, cnt)]), np.uint8)
+    pi = np.array([p[0] for p in pairs], np.int32); pj = np.array([p[1] for p in pairs], np.int32)
+    cap = np.minimum(cnt[pi], cnt[pj])
+    out_off = np.zeros(len(pairs), np.int32); out_off[1:] = np.cumsum(cap)[:-1]
+    out = np.zeros((max(int(cap.sum()), 1), 2), np.int32); out_n = np.zeros(len(pairs), np.int32)
+    if native.LIB.match_pairs(ptr(desc), ptr(off), ptr(cnt), ptr(pi), ptr(pj), len(pairs), float(ratio), float(DESC_SCALE) ** 2,
+                              ptr(out_off), ptr(out), ptr(out_n), int(threads)):
+        return None
+    return [out[o:o + k].astype(int) for o, k in zip(out_off, out_n)]
+
+
+def match_u8_reference(a, b, ratio=0.82):
+    """The arithmetic of native.c match_one in numpy (for the tests)."""
+    if len(a) < 2 or len(b) < 2:
+        return np.zeros((0, 2), int)
+    S = a.astype(np.int64) @ b.astype(np.int64).T
+    i1 = np.arange(len(a)); i2 = np.arange(len(b))
+    nn12 = S.argmax(1); best12 = S[i1, nn12]
+    T = S.copy(); T[i1, nn12] = -1; sec12 = T.max(1)
+    nn21 = S.argmax(0); best21 = S[nn21, i2]
+    T = S.copy(); T[nn21, i2] = -1; sec21 = T.max(0)
+    dist = lambda s: np.sqrt(np.maximum(2 - 2 * (s / float(DESC_SCALE) ** 2), 1e-12))
+    r12 = dist(best12) / dist(sec12); r21 = dist(best21) / dist(sec21)
+    ok = (nn21[nn12] == i1) & ((r12 < ratio) | (r21[nn12] < ratio))
+    return np.stack([i1[ok], nn12[ok]], 1)
+
+
 def _ratio_test(nn12, best12, sec12, nn21, best21, sec21, ratio):
     i1 = np.arange(len(nn12))
     dist = lambda s: np.sqrt(np.maximum(2 - 2 * s, 1e-12))
@@ -105,6 +147,15 @@ def ransac_rotation(a, b, thr_rad, iters=600, rng=None):
 
 
 _RIDX = {}
+RANSAC_THREADS = 6
+_RPOOL = []
+
+
+def _ransac_pool():
+    if not _RPOOL:
+        from concurrent.futures import ThreadPoolExecutor
+        _RPOOL.append(ThreadPoolExecutor(RANSAC_THREADS))
+    return _RPOOL[0]
 
 
 def _ransac_indices(n, iters):
@@ -121,15 +172,24 @@ def ransac_rotation_batch(jobs, iters=600, max_elems=2.5e6):
     version spends most of its time in the overhead of ~500 small calls per job.  Same hypotheses,
     same selection (first best), same three refits.  Returns [(R, inlier mask), ...]."""
     if native.LIB is not None:
-        out = []
+        out = []; todo = []
         for x1, x2, f, thr in jobs:
             n = len(x1); R = np.eye(3); inl = np.zeros(n, np.uint8)
             if n >= 3:
                 I1, I2 = _ransac_indices(n, iters)
-                x1 = np.ascontiguousarray(x1, np.float64); x2 = np.ascontiguousarray(x2, np.float64)
+                todo.append((np.ascontiguousarray(x1, np.float64), np.ascontiguousarray(x2, np.float64), n, float(f), float(thr), I1, I2, R, inl))
+            out.append((R, inl))
+
+        def work(part):                         # the C call releases the interpreter lock: the jobs are independent
+            for x1, x2, n, f, thr, I1, I2, R, inl in part:
                 native.LIB.ransac(ptr(x1), ptr(x2), n, f, CX, CY, thr, ptr(I1), ptr(I2), iters, ptr(R), ptr(inl))
-            out.append((R, inl.astype(bool)))
-        return out
+        T = RANSAC_THREADS if len(todo) >= 4 * RANSAC_THREADS else 1
+        if T > 1:
+            todo.sort(key=lambda a: -a[2])      # the long jobs spread evenly over the threads
+            list(_ransac_pool().map(work, [todo[t::T] for t in range(T)]))
+        else:
+            work(todo)
+        return [(R, inl.astype(bool)) for R, inl in out]
     out = [None] * len(jobs)
     order = sorted(range(len(jobs)), key=lambda q: len(jobs[q][0]))
     pos = 0

@@ -34,9 +34,9 @@ threading.Thread(target=lambda: (__import__("scipy.optimize"), __import__("scipy
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from geom import *
-from register import extract_sift, match_desc, ransac_rotation_batch, bundle_adjust, kabsch
+from register import extract_sift, match_desc, match_pairs, quantize_desc, ransac_rotation_batch, bundle_adjust, kabsch
 from planfit import fit_plan, slot_distance, level_by_verticals, PLAN, R_NOM, POLE
-from render import prep_photo, estimate_gains, render_erp, gain_inputs, weight_table, dirs_cached
+from render import prep_photo, prep_all, LazyClips, estimate_gains, render_erp, gain_inputs, weight_table, dirs_cached
 import dense as dn
 import native
 from native import ptr
@@ -126,8 +126,11 @@ def feature_stage(imgs, cfg, after_match=None):
     allpairs = list(itertools.combinations(range(n), 2))
     with threadpool_limits(1, user_api="blas"):        # one BLAS thread per worker, else they oversubscribe (Jetson)
         putative = {}
+        du8 = list(pool.map(lambda ft: quantize_desc(ft[1][:k]), feats)) if cfg["match_u8"] else None
         def match(pairs_, kk):
-            ms = list(pool.map(lambda ij: match_desc(feats[ij[0]][1][:kk], feats[ij[1]][1][:kk], ratio=cfg["ratio"]), pairs_))
+            ms = match_pairs(du8, pairs_, kk, ratio=cfg["ratio"], threads=cfg["threads"]) if du8 is not None else None
+            if ms is None:                              # no compiled library: similarity matrices with numpy
+                ms = list(pool.map(lambda ij: match_desc(feats[ij[0]][1][:kk], feats[ij[1]][1][:kk], ratio=cfg["ratio"]), pairs_))
             for (i, j), m in zip(pairs_, ms):
                 putative.pop((i, j), None)
                 if len(m) >= 6:
@@ -214,6 +217,9 @@ def global_poses(putative, pairs, f, n, cfg):
     return Rarr, f, placed, root, good
 
 
+GUIDED_THREADS = 6
+
+
 def guided_matches_native(feats, Rs, f, placed, radius, min_sim):
     nx, ny = int(W_IMG / radius) + 2, int(H_IMG / radius) + 2
     F = {}
@@ -225,15 +231,23 @@ def guided_matches_native(feats, Rs, f, placed, radius, min_sim):
             native.LIB.grid(ptr(xy), n, radius, nx, ny, ptr(st), ptr(it))
             F[i] = (xy, de, n, st, it)
     c95 = np.cos(np.radians(95.0)); obs = []
-    for i, j in itertools.combinations(placed, 2):
-        if i not in F or j not in F or Rs[i][:, 2] @ Rs[j][:, 2] < c95:
-            continue
-        xi, di, ni, _, _ = F[i]; xj, dj, nj, st, it = F[j]
-        M = np.ascontiguousarray(Rs[j].T @ Rs[i]); oi = np.empty(nj, np.int32); oj = np.empty(nj, np.int32)
-        m = native.LIB.guided(ptr(xi), ptr(di), ni, ptr(xj), ptr(dj), nj, ptr(st), ptr(it), nx, ny, ptr(M), f, CX, CY, W_IMG, H_IMG,
-                              radius, min_sim, ptr(oi), ptr(oj))
+    pl = [(i, j) for i, j in itertools.combinations(placed, 2) if i in F and j in F and not Rs[i][:, 2] @ Rs[j][:, 2] < c95]
+    if not pl:
+        return obs
+    # every pair in one C call (threads inside): hundreds of small calls from here would each hand the interpreter lock over
+    nph = max(F) + 1
+    adr = lambda k, dt=np.uint64: np.array([F[i][k].ctypes.data if i in F else 0 for i in range(nph)], dt)
+    xy, de, st, it = adr(0), adr(1), adr(3), adr(4)
+    cnt = np.array([F[i][2] if i in F else 0 for i in range(nph)], np.int32)
+    pi = np.array([p[0] for p in pl], np.int32); pj = np.array([p[1] for p in pl], np.int32)
+    M = np.ascontiguousarray(np.stack([Rs[j].T @ Rs[i] for i, j in pl]), np.float64)
+    out_off = np.zeros(len(pl), np.int32); out_off[1:] = np.cumsum(cnt[pj])[:-1]
+    tot = int(cnt[pj].sum()); oi = np.empty(tot, np.int32); oj = np.empty(tot, np.int32); out_m = np.zeros(len(pl), np.int32)
+    native.LIB.guided_pairs(ptr(xy), ptr(de), ptr(cnt), ptr(st), ptr(it), nx, ny, ptr(pi), ptr(pj), len(pl), ptr(M), f, CX, CY, W_IMG, H_IMG,
+                            radius, min_sim, ptr(out_off), ptr(oi), ptr(oj), ptr(out_m), GUIDED_THREADS)
+    for (i, j), o, m in zip(pl, out_off, out_m):
         if m >= 4:
-            obs.append((i, j, xi[oi[:m]], xj[oj[:m]], 1.0))
+            obs.append((i, j, F[i][0][oi[o:o + m]], F[j][0][oj[o:o + m]], 1.0))
     return obs
 
 
@@ -297,10 +311,7 @@ def run(images_dir, out_path, cfg, dump=None):
                 h(imgs)
             except Exception as e:              # e.g. GPU set-up: the CPU path does not need it
                 log(f"hook failed ({e!r}), continuing")
-        def prep_one(im):                       # photo for blending + its pose-independent inputs of the gain estimate
-            pr = prep_photo(im)
-            return pr + (gain_inputs(pr[0], pr[1]),)
-        prep_f.extend(prep_pool.submit(prep_one, im) for im in imgs)
+        prep_f.extend(prep_pool.submit(prep_all, im) for im in imgs)   # photo for blending + inputs of the gain estimate
         prep_pool.submit(dirs_cached, 1024, 512)
     feats, putative, pairs, f = feature_stage(imgs, cfg, after_match=after_match)
     Rs, f, placed, root, good = global_poses(putative, pairs, f, n, cfg)
@@ -335,7 +346,7 @@ def run(images_dir, out_path, cfg, dump=None):
         G, assign, dist, _ = fit_plan(Rs, placed, G0=G)
 
     prep = [p.result() for p in prep_f]; prep_pool.shutdown()
-    lins = [p[0] for p in prep]; sats = [p[1] for p in prep]; clips = [p[2] for p in prep]; gin = [p[3] for p in prep]
+    lins = [p[0] for p in prep]; sats = [p[1] for p in prep]; clips = LazyClips(imgs, [p[2] for p in prep]); gin = [p[3] for p in prep]
     threading.Thread(target=weight_table, args=(cfg["weight_kind"], cfg["feather_power"], f), daemon=True).start()   # f is final
 
     # --- photos without usable features: direct alignment in the free slots
@@ -471,6 +482,8 @@ CFG = dict(
     # pairs that look in overlapping directions (< match_redo_deg apart) without a verified match are matched
     # again with match_nmax features.  match_first=0: one pass with match_nmax for all pairs (previous behaviour)
     match_nmax=1000, match_first=500, match_redo_deg=75.0,
+    # uint8 descriptors and one threaded C call for all pairs (False: float similarity matrices, as before)
+    match_u8=True,
     hfov_grid=[72, 73, 74, 75, 76, 77], ransac_px=2.5, ransac_iters=400, min_inliers=8,
     min_tree_edge=12, tree_consistency_deg=4.0, max_slot_dist_deg=10.5,
     guided=[(3.0, 0.75), (1.5, 0.7)], huber_px=1.5,

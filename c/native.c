@@ -252,3 +252,285 @@ int guided(const double *xi, const float *di, int ni, const double *xj, const fl
     free(bs); free(bi);
     return m;
 }
+
+/* ---------------------------------------------------------------- descriptor matching, all pairs in one call
+ * Descriptors are uint8 (RootSIFT x 512), so the similarity of two descriptors is an integer dot product:
+ * one instruction per 16 values, and a photo's descriptor table (128 bytes a row) stays in the cache.  No
+ * n x m matrix is stored and the pairs run on threads of this library (no interpreter lock in the way).
+ * The selection is the one of match_desc: mutual nearest neighbours that pass the ratio test in at least
+ * one direction; equal similarities resolve to the lower index. */
+#include <pthread.h>
+#include <stdint.h>
+#if defined(__ARM_FEATURE_DOTPROD)
+#include <arm_neon.h>
+#endif
+#define DLEN 128
+
+static void row_dots(const uint8_t *restrict a, const uint8_t *restrict B, int m, int32_t *restrict v)
+{
+#if defined(__ARM_FEATURE_DOTPROD)
+    const uint8x16_t a0 = vld1q_u8(a), a1 = vld1q_u8(a + 16), a2 = vld1q_u8(a + 32), a3 = vld1q_u8(a + 48),
+                     a4 = vld1q_u8(a + 64), a5 = vld1q_u8(a + 80), a6 = vld1q_u8(a + 96), a7 = vld1q_u8(a + 112);
+    const uint32x4_t z = vdupq_n_u32(0);
+    for (int j = 0; j < m; j++) {
+        const uint8_t *b = B + (size_t)j * DLEN;
+        uint32x4_t s0 = vdotq_u32(z, a0, vld1q_u8(b)), s1 = vdotq_u32(z, a1, vld1q_u8(b + 16));
+        uint32x4_t s2 = vdotq_u32(z, a2, vld1q_u8(b + 32)), s3 = vdotq_u32(z, a3, vld1q_u8(b + 48));
+        s0 = vdotq_u32(s0, a4, vld1q_u8(b + 64)); s1 = vdotq_u32(s1, a5, vld1q_u8(b + 80));
+        s2 = vdotq_u32(s2, a6, vld1q_u8(b + 96)); s3 = vdotq_u32(s3, a7, vld1q_u8(b + 112));
+        v[j] = (int32_t)vaddvq_u32(vaddq_u32(vaddq_u32(s0, s1), vaddq_u32(s2, s3)));
+    }
+#else
+    for (int j = 0; j < m; j++) {
+        const uint8_t *b = B + (size_t)j * DLEN;
+        uint32_t s = 0;
+        for (int k = 0; k < DLEN; k++) s += (uint32_t)a[k] * b[k];
+        v[j] = (int32_t)s;
+    }
+#endif
+}
+
+/* matches of one pair, written as (i, j) with ascending i; returns their number.  w: scratch of 4 m + 3 n ints */
+static int match_one(const uint8_t *A, int n, const uint8_t *B, int m, double ratio, double scale2, int32_t *out, int32_t *w)
+{
+    if (n < 2 || m < 2) return 0;
+    int32_t *restrict v = w, *restrict cb = w + m, *restrict cs = w + 2 * m, *restrict ci = w + 3 * m;
+    int32_t *ri = w + 4 * m, *rb = ri + n, *rs = rb + n;
+    for (int j = 0; j < m; j++) { cb[j] = -1; cs[j] = -1; ci[j] = 0; }
+    for (int i = 0; i < n; i++) {
+        row_dots(A + (size_t)i * DLEN, B, m, v);
+        int32_t best = -1;
+        for (int j = 0; j < m; j++) {                       /* columns: best, second best, row of the best */
+            int32_t x = v[j], b = cb[j], c = cs[j];
+            int gt = x > b;
+            int32_t lo = gt ? b : x;
+            cs[j] = lo > c ? lo : c;
+            cb[j] = gt ? x : b;
+            ci[j] = gt ? i : ci[j];
+            best = x > best ? x : best;
+        }
+        int at = 0;
+        while (v[at] != best) at++;                         /* first column with the best value */
+        int32_t second = -1;
+        for (int j = 0; j < at; j++) second = v[j] > second ? v[j] : second;
+        for (int j = at + 1; j < m; j++) second = v[j] > second ? v[j] : second;
+        ri[i] = at; rb[i] = best; rs[i] = second;
+    }
+    int k = 0;
+    for (int i = 0; i < n; i++) {
+        int j = ri[i];
+        if (ci[j] != i) continue;
+        double d1 = 2 - 2 * (rb[i] / scale2), d2 = 2 - 2 * (rs[i] / scale2), e1 = 2 - 2 * (cb[j] / scale2), e2 = 2 - 2 * (cs[j] / scale2);
+        double r12 = sqrt(d1 > 1e-12 ? d1 : 1e-12) / sqrt(d2 > 1e-12 ? d2 : 1e-12);
+        double r21 = sqrt(e1 > 1e-12 ? e1 : 1e-12) / sqrt(e2 > 1e-12 ? e2 : 1e-12);
+        if (r12 < ratio || r21 < ratio) { out[2 * k] = i; out[2 * k + 1] = j; k++; }
+    }
+    return k;
+}
+
+typedef struct {
+    const uint8_t *desc; const int32_t *off, *cnt, *pi, *pj, *out_off; int32_t *out, *out_n;
+    int npairs, maxn, failed; int next; double ratio, scale2;
+} match_job;
+
+static void *match_worker(void *arg)
+{
+    match_job *q = (match_job *)arg;
+    int32_t *w = (int32_t *)malloc(sizeof(int32_t) * 7 * (size_t)(q->maxn > 0 ? q->maxn : 1));
+    if (!w) { __atomic_store_n(&q->failed, 1, __ATOMIC_RELAXED); return NULL; }
+    for (;;) {
+        int p = __atomic_fetch_add(&q->next, 1, __ATOMIC_RELAXED);
+        if (p >= q->npairs) break;
+        int i = q->pi[p], j = q->pj[p];
+        q->out_n[p] = match_one(q->desc + (size_t)q->off[i] * DLEN, q->cnt[i], q->desc + (size_t)q->off[j] * DLEN, q->cnt[j],
+                                q->ratio, q->scale2, q->out + 2 * (size_t)q->out_off[p], w);
+    }
+    free(w);
+    return NULL;
+}
+
+/* desc: all descriptors (rows of 128 uint8); photo i owns rows off[i] .. off[i] + cnt[i].  Pair p = (pi[p], pj[p])
+ * writes its matches at out[2 out_off[p] ..] (room for min(cnt) of them) and their number to out_n[p].
+ * Returns 0, or 1 if a thread could not get its scratch memory (the caller then uses the numpy code). */
+int match_pairs(const uint8_t *desc, const int32_t *off, const int32_t *cnt, const int32_t *pi, const int32_t *pj, int npairs,
+                double ratio, double scale2, const int32_t *out_off, int32_t *out, int32_t *out_n, int threads)
+{
+    match_job q = {desc, off, cnt, pi, pj, out_off, out, out_n, npairs, 0, 0, 0, ratio, scale2};
+    for (int p = 0; p < npairs; p++) {
+        if (cnt[pi[p]] > q.maxn) q.maxn = cnt[pi[p]];
+        if (cnt[pj[p]] > q.maxn) q.maxn = cnt[pj[p]];
+    }
+    if (threads > 16) threads = 16;
+    if (threads > npairs) threads = npairs;
+    pthread_t th[16]; int started = 0;
+    for (int t = 1; t < threads; t++)
+        if (pthread_create(&th[started], NULL, match_worker, &q) == 0) started++;
+    match_worker(&q);                                       /* this thread works too */
+    for (int t = 0; t < started; t++) pthread_join(th[t], NULL);
+    return q.failed;
+}
+
+/* ---------------------------------------------------------------- guided matching, all pairs in one call
+ * The same guided() for every pair, on threads of this library (the pairs are independent). */
+typedef struct {
+    const double *const *xy; const float *const *de; const int32_t *n; const int *const *st; const int *const *it;
+    const int32_t *pi, *pj, *out_off; const double *M; int *oi, *oj; int32_t *out_m;
+    int nx, ny, npairs, next; double f, cx, cy, W, Ht, rad, min_sim;
+} guided_job;
+
+static void *guided_worker(void *arg)
+{
+    guided_job *q = (guided_job *)arg;
+    for (;;) {
+        int p = __atomic_fetch_add(&q->next, 1, __ATOMIC_RELAXED);
+        if (p >= q->npairs) break;
+        int i = q->pi[p], j = q->pj[p];
+        q->out_m[p] = guided(q->xy[i], q->de[i], q->n[i], q->xy[j], q->de[j], q->n[j], q->st[j], q->it[j], q->nx, q->ny,
+                             q->M + 9 * (size_t)p, q->f, q->cx, q->cy, q->W, q->Ht, q->rad, q->min_sim,
+                             q->oi + q->out_off[p], q->oj + q->out_off[p]);
+    }
+    return NULL;
+}
+
+/* xy, de, st, it: one pointer per photo (its points, descriptors and grid); pair p = (pi[p], pj[p]) with the
+ * rotation M[9 p ..] writes its matches at oi/oj[out_off[p] ..] (room for n[pj[p]]) and their number to out_m[p]. */
+void guided_pairs(const double *const *xy, const float *const *de, const int32_t *n, const int *const *st, const int *const *it,
+                  int nx, int ny, const int32_t *pi, const int32_t *pj, int npairs, const double *M, double f, double cx, double cy,
+                  double W, double Ht, double rad, double min_sim, const int32_t *out_off, int *oi, int *oj, int32_t *out_m, int threads)
+{
+    guided_job q = {xy, de, n, st, it, pi, pj, out_off, M, oi, oj, out_m, nx, ny, npairs, 0, f, cx, cy, W, Ht, rad, min_sim};
+    if (threads > 16) threads = 16;
+    if (threads > npairs) threads = npairs;
+    pthread_t th[16]; int started = 0;
+    for (int t = 1; t < threads; t++)
+        if (pthread_create(&th[started], NULL, guided_worker, &q) == 0) started++;
+    guided_worker(&q);
+    for (int t = 0; t < started; t++) pthread_join(th[t], NULL);
+}
+
+/* ---------------------------------------------------------------- a small thread pool: fn(ctx, index) for index 0 .. n-1 */
+typedef void (*task_fn)(void *ctx, int index);
+typedef struct { task_fn fn; void *ctx; int n, next; } pool_job;
+
+static void *pool_worker(void *arg)
+{
+    pool_job *q = (pool_job *)arg;
+    for (;;) {
+        int k = __atomic_fetch_add(&q->next, 1, __ATOMIC_RELAXED);
+        if (k >= q->n) break;
+        q->fn(q->ctx, k);
+    }
+    return NULL;
+}
+
+static void parallel_for(task_fn fn, void *ctx, int n, int threads)
+{
+    pool_job q = {fn, ctx, n, 0};
+    if (threads > 16) threads = 16;
+    if (threads > n) threads = n;
+    pthread_t th[16]; int started = 0;
+    for (int t = 1; t < threads; t++)
+        if (pthread_create(&th[started], NULL, pool_worker, &q) == 0) started++;
+    pool_worker(&q);
+    for (int t = 0; t < started; t++) pthread_join(th[t], NULL);
+}
+
+/* ---------------------------------------------------------------- photometric gains: overlap sums of all photo pairs
+ * render.estimate_gains in one call.  Every photo is resampled into its part of a small ERP (rows v0..v1, columns
+ * c0..c1) from its smoothed version, with the same 1/32 pixel sample positions as cv2.remap; then every pair of
+ * photos adds up its common pixels (weight cos(latitude)). */
+#define PW 864
+#define PH 648
+typedef struct {
+    int m, W, H; const float *R; float f, nf; const float *const *small; const float *const *bad; const int32_t *box;
+    const float *dirs, *coslat; float **col; uint8_t **msk; double *wsum, *si, *sj; int failed;
+} gain_job;
+
+static void gain_layer(void *ctx, int a)
+{
+    gain_job *q = (gain_job *)ctx;
+    const int32_t *bx = q->box + 4 * a; int v0 = bx[0], v1 = bx[1], c0 = bx[2], c1 = bx[3], h = v1 - v0, w = c1 - c0;
+    if (h <= 0 || w <= 0) return;
+    float *col = (float *)malloc(sizeof(float) * 3 * (size_t)h * w); uint8_t *mk = (uint8_t *)malloc((size_t)h * w);
+    if (!col || !mk) { free(col); free(mk); __atomic_store_n(&q->failed, 1, __ATOMIC_RELAXED); return; }
+    q->col[a] = col; q->msk[a] = mk;
+    const float *R = q->R + 9 * a, *S = q->small[a], *B = q->bad[a];
+    const float cxf = (float)((PW - 1) / 2.0), cyf = (float)((PH - 1) / 2.0);
+    for (int v = 0; v < h; v++) {
+        const float *d = q->dirs + ((size_t)(v0 + v) * q->W + c0) * 3;
+        float *o = col + (size_t)v * w * 3; uint8_t *k = mk + (size_t)v * w;
+        for (int c = 0; c < w; c++, d += 3, o += 3) {
+            float px = d[0] * R[0] + d[1] * R[3] + d[2] * R[6], py = d[0] * R[1] + d[1] * R[4] + d[2] * R[7], z = d[0] * R[2] + d[1] * R[5] + d[2] * R[8];
+            k[c] = 0;
+            if (!(z > 0.05f)) continue;
+            float x = q->f * px / z + cxf, y = q->nf * py / z + cyf;
+            if (!(x > 3 && x < PW - 4 && y > 3 && y < PH - 4)) continue;
+            int sx = (int)lrintf(x * 32.f), sy = (int)lrintf(y * 32.f), ix = sx >> 5, iy = sy >> 5;
+            float ax = (float)(sx & 31) * (1.f / 32), ay = (float)(sy & 31) * (1.f / 32);
+            float w00 = (1.f - ay) * (1.f - ax), w01 = (1.f - ay) * ax, w10 = ay * (1.f - ax), w11 = ay * ax;
+            const float *b = B + (size_t)iy * PW + ix;
+            if (!(b[0] * w00 + b[1] * w01 + b[PW] * w10 + b[PW + 1] * w11 < 0.01f)) continue;
+            const float *s = S + ((size_t)iy * PW + ix) * 3;
+            for (int ch = 0; ch < 3; ch++) o[ch] = s[ch] * w00 + s[3 + ch] * w01 + s[3 * PW + ch] * w10 + s[3 * PW + 3 + ch] * w11;
+            k[c] = 1;
+        }
+    }
+}
+
+static void gain_pair(void *ctx, int p)
+{
+    gain_job *q = (gain_job *)ctx;
+    int a = 0, rest = p;                                    /* p-th pair (a, b), a < b, in the order of nested loops */
+    while (rest >= q->m - 1 - a) { rest -= q->m - 1 - a; a++; }
+    int b = a + 1 + rest;
+    const int32_t *A = q->box + 4 * a, *Bx = q->box + 4 * b;
+    int v0 = A[0] > Bx[0] ? A[0] : Bx[0], v1 = A[1] < Bx[1] ? A[1] : Bx[1], c0 = A[2] > Bx[2] ? A[2] : Bx[2], c1 = A[3] < Bx[3] ? A[3] : Bx[3];
+    q->wsum[p] = -1;
+    if (v1 - v0 < 4 || c1 <= c0 || !q->col[a] || !q->col[b]) return;
+    int wa = A[3] - A[2], wb = Bx[3] - Bx[2];
+    double ws = 0, sa[3] = {0, 0, 0}, sb[3] = {0, 0, 0};
+    for (int v = v0; v < v1; v++) {
+        const uint8_t *ma = q->msk[a] + (size_t)(v - A[0]) * wa + (c0 - A[2]), *mb = q->msk[b] + (size_t)(v - Bx[0]) * wb + (c0 - Bx[2]);
+        const float *ca = q->col[a] + ((size_t)(v - A[0]) * wa + (c0 - A[2])) * 3, *cb = q->col[b] + ((size_t)(v - Bx[0]) * wb + (c0 - Bx[2])) * 3;
+        double cl = q->coslat[v], n = 0, ra[3] = {0, 0, 0}, rb[3] = {0, 0, 0};
+        for (int c = 0; c < c1 - c0; c++)
+            if (ma[c] & mb[c]) {
+                n += 1;
+                for (int ch = 0; ch < 3; ch++) { ra[ch] += ca[3 * c + ch]; rb[ch] += cb[3 * c + ch]; }
+            }
+        ws += n * cl;
+        for (int ch = 0; ch < 3; ch++) { sa[ch] += ra[ch] * cl; sb[ch] += rb[ch] * cl; }
+    }
+    if (ws < 150) return;
+    q->wsum[p] = ws;
+    for (int ch = 0; ch < 3; ch++) { q->si[3 * p + ch] = sa[ch]; q->sj[3 * p + ch] = sb[ch]; }
+}
+
+/* m photos: R (m x 9 floats, row-major rotations), small / bad (per photo: 648 x 864 x 3 and 648 x 864 floats),
+ * box (m x 4: v0, v1, c0, c1), dirs (H x W x 3 unit vectors of the ERP pixels), coslat (H).  For pair p = (a, b),
+ * a < b: wsum[p] (-1: no usable overlap), si / sj [3 p ..] = weighted colour sums of a and b.  Returns 1 on failure. */
+int gain_sums(int m, const float *R, double f, const float *const *small, const float *const *bad, const int32_t *box,
+              const float *dirs, const float *coslat, int W, int H, double *wsum, double *si, double *sj, int threads)
+{
+    gain_job q = {m, W, H, R, (float)f, (float)(-f), small, bad, box, dirs, coslat, NULL, NULL, wsum, si, sj, 0};
+    q.col = (float **)calloc((size_t)m, sizeof(float *)); q.msk = (uint8_t **)calloc((size_t)m, sizeof(uint8_t *));
+    if (!q.col || !q.msk) { free(q.col); free(q.msk); return 1; }
+    parallel_for(gain_layer, &q, m, threads);
+    if (!q.failed) parallel_for(gain_pair, &q, m * (m - 1) / 2, threads);
+    for (int a = 0; a < m; a++) { free(q.col[a]); free(q.msk[a]); }
+    free(q.col); free(q.msk);
+    return q.failed;
+}
+
+/* ---------------------------------------------------------------- photo preparation (render.prep_photo + the masks of gain_inputs)
+ * One pass over a 648 x 864 BGR photo: lin = value / vignetting, sat = some channel >= 250, dark = all lin < 12. */
+void prep_photo(const uint8_t *restrict img, const float *restrict vig, float *restrict lin, uint8_t *restrict sat, uint8_t *restrict dark, int npix)
+{
+    for (int p = 0; p < npix; p++) {
+        const uint8_t *s = img + 3 * (size_t)p; float *o = lin + 3 * (size_t)p; float v = vig[p];
+        uint8_t mx = s[0] > s[1] ? s[0] : s[1]; mx = mx > s[2] ? mx : s[2];
+        o[0] = (float)s[0] / v; o[1] = (float)s[1] / v; o[2] = (float)s[2] / v;
+        float fm = o[0] > o[1] ? o[0] : o[1]; fm = fm > o[2] ? fm : o[2];
+        sat[p] = mx >= 250; dark[p] = fm < 12.f;
+    }
+}

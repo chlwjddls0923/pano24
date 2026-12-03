@@ -3,6 +3,8 @@ import numpy as np
 import cv2
 from concurrent.futures import ThreadPoolExecutor
 from blas_threads import threadpool_limits
+import native
+from native import ptr
 import threading
 from geom import *
 
@@ -106,15 +108,47 @@ def weight_map(x, y, kind="linear", power=1.0, f=None):
     return w
 
 
-def prep_photo(img_u8):
-    """uint8 BGR photo -> (devignetted float32 image, per-pixel 'unreliable' mask, per-channel clip mask)."""
-    sat = (img_u8.max(2) >= 250)
+def clip_mask(img_u8):
+    """Per-channel mask (float32) of the clipped values of a photo, grown by CLIP_DILATE."""
     clip = (img_u8 >= CLIP_LEVEL).astype(np.uint8)
     if CLIP_DILATE > 1:
         clip = cv2.dilate(clip, np.ones((CLIP_DILATE, CLIP_DILATE), np.uint8))
-    clip = clip.astype(np.float32)
+    return clip.astype(np.float32)
+
+
+def prep_photo(img_u8):
+    """uint8 BGR photo -> (devignetted float32 image, per-pixel 'unreliable' mask, per-channel clip mask)."""
+    sat = (img_u8.max(2) >= 250)
     lin = img_u8.astype(np.float32) / VIG[..., None]
-    return lin, sat, clip
+    return lin, sat, clip_mask(img_u8)
+
+
+def prep_all(img_u8):
+    """prep_photo and gain_inputs of one photo: (lin, sat, clip, (small, bad)).  With the C library the per-pixel
+    parts are one pass (same values) and clip is None: only the CPU render reads it, see LazyClips."""
+    if native.LIB is not None and img_u8.dtype == np.uint8 and img_u8.shape == (H_IMG, W_IMG, 3) and VIG.shape == (H_IMG, W_IMG):
+        im = np.ascontiguousarray(img_u8)
+        lin = np.empty((H_IMG, W_IMG, 3), np.float32); sat = np.empty((H_IMG, W_IMG), np.uint8); dark = np.empty((H_IMG, W_IMG), np.uint8)
+        native.LIB.prep_photo(ptr(im), ptr(VIG), ptr(lin), ptr(sat), ptr(dark), H_IMG * W_IMG)
+        small = cv2.GaussianBlur(lin, (0, 0), 1.5)
+        bad = cv2.dilate(sat, np.ones((5, 5), np.uint8))
+        return lin, sat.view(np.bool_), None, (small, np.maximum(bad, dark).astype(np.float32))
+    lin, sat, clip = prep_photo(img_u8)
+    return lin, sat, clip, gain_inputs(lin, sat)
+
+
+class LazyClips:
+    """clips[i] for render_erp: the masks that prep_all left out are made when (if) they are read."""
+    def __init__(self, imgs, clips):
+        self.imgs = imgs; self.clips = list(clips)
+
+    def __len__(self):
+        return len(self.clips)
+
+    def __getitem__(self, i):
+        if self.clips[i] is None:
+            self.clips[i] = clip_mask(self.imgs[i])
+        return self.clips[i]
 
 
 _WTAB = {}
@@ -139,6 +173,32 @@ def gain_inputs(lin, sat):
     bad = cv2.dilate(sat.astype(np.uint8), np.ones((5, 5), np.uint8))
     dark = (lin.max(2) < 12).astype(np.uint8)
     return small, np.maximum(bad, dark).astype(np.float32)
+
+
+GAINS_NATIVE = True
+
+
+def _gain_sums_native(Rs, f, idx, W, H, pre, coslat, threads):
+    """The layers and pair sums of estimate_gains in one C call (native.c gain_sums).  None: use the numpy code."""
+    m = len(idx)
+    if m < 2:
+        return []
+    box = np.empty((m, 4), np.int32)
+    for a, i in enumerate(idx):
+        v0, v1 = footprint_rows(Rs[i], f, H)
+        cs = footprint_cols(Rs[i], f, W)
+        box[a] = (v0, v1) + (cs[0] if len(cs) == 1 else (0, W))
+    keep = [(np.ascontiguousarray(pre[i][0], np.float32), np.ascontiguousarray(pre[i][1], np.float32)) for i in idx]
+    if any(s.shape != (H_IMG, W_IMG, 3) or b.shape != (H_IMG, W_IMG) for s, b in keep):
+        return None
+    small = np.array([s.ctypes.data for s, _ in keep], np.uint64); bad = np.array([b.ctypes.data for _, b in keep], np.uint64)
+    R32 = np.ascontiguousarray(np.stack([np.asarray(Rs[i]) for i in idx]).astype(np.float32).reshape(m, 9))
+    dirs = np.ascontiguousarray(dirs_cached(W, H), np.float32); cl = np.ascontiguousarray(coslat.ravel(), np.float32)
+    npair = m * (m - 1) // 2
+    wsum = np.empty(npair); si = np.empty((npair, 3)); sj = np.empty((npair, 3))
+    if native.LIB.gain_sums(m, ptr(R32), float(f), ptr(small), ptr(bad), ptr(box), ptr(dirs), ptr(cl), W, H, ptr(wsum), ptr(si), ptr(sj), int(threads)):
+        return None
+    return [None if w < 0 else (float(w), si[p], sj[p]) for p, w in enumerate(wsum)]
 
 
 def estimate_gains(lins, sats, Rs, f, idx=None, W=1024, lam=1e-3, threads=6, pre=None):
@@ -179,10 +239,12 @@ def estimate_gains(lins, sats, Rs, f, idx=None, W=1024, lam=1e-3, threads=6, pre
         wm = (m * coslat[v0:v1])[..., None]
         return wsum, (ci * wm).sum((0, 1)), (cj * wm).sum((0, 1))
     pairs = [(idx[a], idx[b_]) for a in range(len(idx)) for b_ in range(a + 1, len(idx))]
-    with threadpool_limits(1, user_api="blas"):
-        with ThreadPoolExecutor(threads) as ex:
-            layers = dict(zip(idx, ex.map(layer, idx)))
-            sums = list(ex.map(pair, pairs))     # pairs are independent; collected in the original order
+    sums = _gain_sums_native(Rs, f, idx, W, H, pre, coslat, threads) if (GAINS_NATIVE and native.LIB is not None and pre is not None and W_IMG == 864 and H_IMG == 648) else None
+    if sums is None:
+        with threadpool_limits(1, user_api="blas"):
+            with ThreadPoolExecutor(threads) as ex:
+                layers = dict(zip(idx, ex.map(layer, idx)))
+                sums = list(ex.map(pair, pairs))     # pairs are independent; collected in the original order
     A = []; rhs = [[], [], []]; wts = []
     for (i, j), r in zip(pairs, sums):
         if r is None:
