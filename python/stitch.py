@@ -15,7 +15,6 @@ Pipeline
 
 Usage: python stitch.py --images DIR --out result.png
 """
-import argparse
 import ast
 import itertools
 import os
@@ -30,6 +29,7 @@ from blas_threads import threadpool_limits      # before numpy: see blas_threads
 import numpy as np
 import cv2
 import threading
+import early
 import native as _native
 if _native.LIB is None:
     # without the C library scipy is needed (assignment, k-d tree): ~0.3 s to import, first used after feature
@@ -63,17 +63,18 @@ JPEG_BYTES = {}                               # id(photo) -> file size
 
 
 def load_images(images_dir):
-    names = sorted(n for n in os.listdir(images_dir) if n.lower().endswith((".jpg", ".jpeg", ".png")))
-    with ThreadPoolExecutor(6) as ex:                   # JPEG decoding releases the GIL
-        imgs = list(ex.map(lambda n: cv2.imread(os.path.join(images_dir, n), cv2.IMREAD_COLOR), names))
+    names = early.photo_names(images_dir)
+    got = early.photos(images_dir, names)               # already read by the early start (stitch_gpu.py)?
+    if got is None:
+        with ThreadPoolExecutor(6) as ex:               # JPEG decoding releases the GIL
+            got = list(ex.map(lambda n: early.read_photo(os.path.join(images_dir, n)), names))
     keep_n, keep_i = [], []
-    for n_, im in zip(names, imgs):
+    for n_, (im, shp) in zip(names, got):
         if im is None:
             log(f"cannot read {n_}: ignored")
             continue
-        if im.shape[:2] != (H_IMG, W_IMG):              # not expected (the task gives 864x648); better than giving up
-            log(f"photo {n_} is {im.shape[1]}x{im.shape[0]}: resized to {W_IMG}x{H_IMG}")
-            im = cv2.resize(im, (W_IMG, H_IMG), interpolation=cv2.INTER_AREA)
+        if shp is not None:
+            log(f"photo {n_} is {shp[1]}x{shp[0]}: resized to {W_IMG}x{H_IMG}")
         keep_n.append(n_); keep_i.append(im)
         JPEG_BYTES[id(im)] = os.path.getsize(os.path.join(images_dir, n_))
     if not keep_i:
@@ -114,11 +115,39 @@ def save_png(path, img_u8, fast=True):
         fh.write(buf.tobytes())
 
 
+PNG_NATIVE = True
+
+
+def save_png_native(path, erp, scale):
+    """The final steps in one C call: float image (BGR) -> 8 bit -> RGB -> a complete uncompressed PNG file in memory,
+    then one write.  The same pixels as to_u8 + save_png.  False if it cannot be done (the caller then does that)."""
+    try:
+        if not (PNG_NATIVE and native.LIB is not None and erp.dtype == np.float32 and erp.flags.c_contiguous and erp.ndim == 3 and erp.shape[2] == 3):
+            return False
+        h, w = erp.shape[:2]
+        buf = np.empty(native.LIB.png_size(h, w), np.uint8)
+        n = native.LIB.png_rgb(ptr(erp), h, w, scale, ptr(buf), 4)
+        if n != len(buf):
+            return False
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        except OSError:
+            pass
+        with open(path, "wb") as fh:
+            fh.write(buf)
+        return True
+    except Exception as e:
+        log(f"native PNG writer failed ({e!r}), using the Python one")
+        return False
+
+
 # ------------------------------------------------------------------ feature stage
 def feature_stage(imgs, cfg, after_match=None):
     n = len(imgs)
     pool = ThreadPoolExecutor(cfg["threads"])           # OpenCV and numpy BLAS release the GIL
-    cv_threads = cv2.getNumThreads()
+    # the early start may already be extracting the features of these photos with these settings
+    ahead = early.features(imgs, cfg["sift_contrast"], cfg["sift_nmax"], cfg["sift_scale"]) if cfg["sift_full_below_bytes"] <= 0 and cfg["sift_redo_below"] <= 0 else None
+    cv_threads = early.RUN.cv_threads if early.RUN is not None else cv2.getNumThreads()    # the value before any of this
     cv2.setNumThreads(1)                                # one photo per core; OpenCV's own threads would only compete
     # most detailed photos first (JPEG size predicts the SIFT time), so that no core ends up alone with a slow one
     order = sorted(range(n), key=lambda i: -JPEG_BYTES.get(id(imgs[i]), 0))
@@ -126,7 +155,13 @@ def feature_stage(imgs, cfg, after_match=None):
     # full size: they are the ones that are hard to place, and they have few features to lose
     full = cfg["sift_full_below_bytes"]
     sc = lambda i: 1.0 if JPEG_BYTES.get(id(imgs[i]), 0) < full else cfg["sift_scale"]
-    done = dict(zip(order, pool.map(lambda i: extract_sift(cv2.cvtColor(imgs[i], cv2.COLOR_BGR2GRAY), contrast=cfg["sift_contrast"], nmax=cfg["sift_nmax"], scale=sc(i)), order)))
+    done = None
+    if ahead:
+        got = ahead[0].wait()
+        if got is not None:
+            done = {i: got[k] for i, k in enumerate(ahead[1])}
+    if done is None:
+        done = dict(zip(order, pool.map(lambda i: extract_sift(cv2.cvtColor(imgs[i], cv2.COLOR_BGR2GRAY), contrast=cfg["sift_contrast"], nmax=cfg["sift_nmax"], scale=sc(i)), order)))
     if cfg["sift_scale"] != 1.0 and cfg["sift_redo_below"] > 0:
         # reduced photos lose fine features; photos that end up with few get the full-size extraction, so that the
         # ones that are hard to place keep everything they had
@@ -493,19 +528,22 @@ def run(images_dir, out_path, cfg, dump=None):
     st = {}
     erp = render_erp(lins, clips, Rp, f, gains, idx=placed, W=2048, ss=cfg["supersample"], power=cfg["feather_power"], kind=cfg["weight_kind"], threads=cfg["threads"],
                      gain_weight=cfg["gain_weight"], stats=st)
-    if native.LIB is not None and erp.dtype == np.float32 and erp.flags.c_contiguous:
-        out = np.empty(erp.shape, np.uint8)             # the two lines below in one pass over the image
-        native.LIB.to_u8(ptr(erp), erp.size, float(cfg["output_scale"]), ptr(out), 4)
-    else:
-        erp = erp * cfg["output_scale"]
-        out = np.clip(erp + 0.5, 0, 255).astype(np.uint8)
-    assert out.shape == (1024, 2048, 3)
-    save_png(out_path, out, fast=cfg["fast_png"])
+    assert erp.shape == (1024, 2048, 3)
+    if not (cfg["fast_png"] and save_png_native(out_path, erp, float(cfg["output_scale"]))):
+        if native.LIB is not None and erp.dtype == np.float32 and erp.flags.c_contiguous:
+            out = np.empty(erp.shape, np.uint8)             # the two lines below in one pass over the image
+            native.LIB.to_u8(ptr(erp), erp.size, float(cfg["output_scale"]), ptr(out), 4)
+        else:
+            erp = erp * cfg["output_scale"]
+            out = np.clip(erp + 0.5, 0, 255).astype(np.uint8)
+        save_png(out_path, out, fast=cfg["fast_png"])
     log(f"wrote {out_path}  (photos used {len(placed)}/{n}, uncovered {st['uncovered_fraction'] * 100:.3f}%, filled {st['filled_fraction'] * 100:.2f}%, hfov {f_to_hfov(f):.3f} deg)")
 
 
 CFG = dict(
-    sift_contrast=0.012, sift_nmax=2000, ratio=0.82,   # 2000 strongest features a photo (4000 before: checked on 250 sets, mean within 0.002, less to describe and match)
+    # the feature settings live in early.py (2000 strongest features a photo; 4000 before: checked on 250 sets, mean
+    # within 0.002, less to describe and match)
+    sift_contrast=early.SIFT["contrast"], sift_nmax=early.SIFT["nmax"], ratio=0.82,
     # first matching pass with the strongest match_first features of every photo; photos it leaves unconnected and
     # pairs that look in overlapping directions (< match_redo_deg apart) without a verified match are matched
     # again with match_nmax features.  match_first=0: one pass with match_nmax for all pairs (previous behaviour)
@@ -515,7 +553,7 @@ CFG = dict(
     # features from photos reduced to 0.9 of their size: 19% fewer pixels for SIFT (the slowest step).  Checked on 250
     # sets: mean quality within 0.002, no set more than 0.07 lower.  0.85 and 0.75 each lost a point on one set, and
     # mixing sizes inside a set (the two options that follow, left off) lost 20 points on one: do not go further.
-    sift_scale=0.9, sift_redo_below=0, sift_full_below_bytes=0,
+    sift_scale=early.SIFT["scale"], sift_redo_below=0, sift_full_below_bytes=0,
     prep_late=True,
     prep_threads=4,                 # background preparation of the photos for blending (while the poses are computed)
     hfov_grid=[72, 73, 74, 75, 76, 77], ransac_px=2.5, ransac_iters=400, min_inliers=8,
@@ -578,6 +616,7 @@ def main_guarded(work, images_dir, out_path):
             traceback.print_exc()
 
 if __name__ == "__main__":
+    import argparse
     ap = argparse.ArgumentParser()
     ap.add_argument("--images", required=True)
     ap.add_argument("--out", default=None)

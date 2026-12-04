@@ -26,6 +26,36 @@ CHILD_LIMIT_S = 90          # the slowest validation set needs about 10 s with t
 PREFETCH_LIST = os.path.join(os.path.dirname(HERE), "weights", "prefetch.txt")
 
 
+class Args:
+    images = out = dump = gpu_parts = None
+
+
+def plain_args(argv):
+    """The arguments in their usual plain form (--images DIR --out FILE, also --dump F, --gpu-parts P, --set k=v,
+    each as "--name value" or "--name=value"), read without argparse: building its parser costs about 0.01 s on the
+    Jetson.  Anything else (abbreviations, unknown or missing things): None, and argparse deals with it as before."""
+    a = Args(); a.set = []
+    names = {"--images": "images", "--out": "out", "--dump": "dump", "--gpu-parts": "gpu_parts", "--set": "set"}
+    k = 0
+    while k < len(argv):
+        name, eq, val = argv[k].partition("=")
+        if name not in names:
+            return None
+        if not eq:
+            k += 1
+            if k >= len(argv) or argv[k].startswith("-"):
+                return None
+            val = argv[k]
+        if name == "--set":
+            a.set.append(val)
+        elif getattr(a, names[name]) is not None:
+            return None                         # given twice
+        else:
+            setattr(a, names[name], val)
+        k += 1
+    return a if a.images else None
+
+
 def prefetch():
     """Asks the system to read the library files of a normal run (listed once by --prefetch-list, see the bottom of
     this file) in one go.  When they are not in memory yet (first run after a restart), importing them page by
@@ -123,6 +153,12 @@ if __name__ == "__main__" and hasattr(os, "fork"):
 sys.path.insert(0, HERE)
 import malloc_tune       # noqa: E402,F401  before anything allocates: see malloc_tune.py
 import blas_threads       # noqa: E402,F401  first: decides the BLAS threads before numpy is imported
+import early              # noqa: E402  numpy and OpenCV, the two slow imports
+ARGS = plain_args(sys.argv[1:]) if __name__ == "__main__" else None
+if ARGS is not None and not ARGS.set and not os.environ.get("STITCH_SET", "").strip() and not os.environ.get("PANO_CPU_ONLY"):
+    # a normal run: the photos are read and their features extracted from now on, while the rest is imported.
+    # Not with changed settings, and not in the second attempt after a crash (that one runs as plainly as possible)
+    early.start(ARGS.images)
 import render_gpu as rg   # noqa: E402
 import dense_gpu as dg    # noqa: E402
 
@@ -195,14 +231,16 @@ if __name__ == "__main__":
         GPU.start(); GPU.ready()
         print(f"prefetch list: {write_prefetch_list()} files -> {PREFETCH_LIST}", flush=True)
         os._exit(0)
-    import argparse
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--images", required=True)
-    ap.add_argument("--out", default=None)
-    ap.add_argument("--dump", default=None)
-    ap.add_argument("--set", action="append", default=[])
-    ap.add_argument("--gpu-parts", default=None, help='예: "render" 또는 "render,dense"')
-    a = ap.parse_args()
+    a = ARGS
+    if a is None:
+        import argparse
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--images", required=True)
+        ap.add_argument("--out", default=None)
+        ap.add_argument("--dump", default=None)
+        ap.add_argument("--set", action="append", default=[])
+        ap.add_argument("--gpu-parts", default=None, help='예: "render" 또는 "render,dense"')
+        a = ap.parse_args()
     if a.gpu_parts is not None:
         configure(a.gpu_parts)
     if os.environ.get("PANO_CPU_ONLY"):

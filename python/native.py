@@ -1,9 +1,12 @@
 """Loads the compiled native.c (LIB is None without it: the numpy code is used).
 Build once per device:  python python/native.py --build     PANO_NATIVE=0 switches it off."""
 import ctypes
-import hashlib
 import os
 import sys
+try:                                            # the plain SHA-1 module: hashlib would load OpenSSL first (0.004 s)
+    from _sha1 import sha1 as _sha1
+except ImportError:
+    from hashlib import sha1 as _sha1
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(os.path.dirname(HERE), "c", "native.c")
@@ -12,7 +15,7 @@ MACHINE = os.uname().machine if hasattr(os, "uname") else __import__("platform")
 
 
 def lib_path():
-    h = hashlib.sha1(open(SRC, "rb").read()).hexdigest()[:10]
+    h = _sha1(open(SRC, "rb").read()).hexdigest()[:10]
     return os.path.join(os.path.dirname(HERE), "weights", "native", f"pano_{MACHINE}_{h}.so")
 
 
@@ -22,7 +25,7 @@ def build():
     tmp = out + ".tmp"
     subprocess.run([os.environ.get("CC", "cc"), "-O3", "-mcpu=native", "-fno-math-errno", "-fno-trapping-math", "-std=gnu11", "-shared", "-fPIC", "-pthread", SRC, "-o", tmp, "-lm"], check=True)
     with open(tmp, "rb+") as fh:
-        os.fsync(fh.fileno()); digest = hashlib.sha1(fh.read()).hexdigest()
+        os.fsync(fh.fileno()); digest = _sha1(fh.read()).hexdigest()
     with open(out + ".sha1", "w") as fh:
         fh.write(digest)
     os.replace(tmp, out)
@@ -32,7 +35,7 @@ def build():
 def damaged(path):
     """True if the library differs from what was built (loading a damaged one can kill the process)."""
     try:
-        return hashlib.sha1(open(path, "rb").read()).hexdigest() != open(path + ".sha1").read().strip()
+        return _sha1(open(path, "rb").read()).hexdigest() != open(path + ".sha1").read().strip()
     except OSError:
         return False                            # no library / no checksum: CDLL decides
 
@@ -60,6 +63,8 @@ def _load():
         L.kth_pair.argtypes = [P, P, ctypes.c_long, ctypes.c_long, P, P]; L.kth_pair.restype = ctypes.c_long
         L.lsap.argtypes = [I, I, P, P]; L.lsap.restype = I
         L.to_u8.argtypes = [P, ctypes.c_long, D, P, I]; L.to_u8.restype = None
+        L.png_size.argtypes = [I, I]; L.png_size.restype = ctypes.c_long
+        L.png_rgb.argtypes = [P, I, I, D, P, I]; L.png_rgb.restype = ctypes.c_long
         L.pushpull_fill.argtypes = [P, P, I, I, D, P]; L.pushpull_fill.restype = I
         L.ratio_count.argtypes = [P, P, P, ctypes.c_long, D]; L.ratio_count.restype = ctypes.c_long
         L.ratio_fill.argtypes = [P, P, P, P, I, I, D, D, P]; L.ratio_fill.restype = I

@@ -795,6 +795,103 @@ void to_u8(const float *x, long n, double scale, uint8_t *o, int threads)
     parallel_for(u8_part, &q, (int)((n + q.chunk - 1) / q.chunk), threads);
 }
 
+/* ---------------------------------------------------------------- the PNG file of the final image
+ * x: H x W x 3 float32 in B, G, R order.  buf receives a complete PNG file (8-bit RGB): filter 0 on every row and one
+ * stored (uncompressed) deflate block per row, so that the rows can be produced by several threads straight into
+ * their place.  Pixel values: exactly the steps of to_u8.  Returns the size of the file, 0 if the image does not
+ * fit this layout.  buf must hold png_size(H, W) bytes. */
+#if defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#endif
+static uint32_t crc32_ieee(uint32_t crc, const uint8_t *p, size_t n)
+{
+    crc = ~crc;
+#if defined(__ARM_FEATURE_CRC32)
+    for (; n >= 8; p += 8, n -= 8) { uint64_t v; memcpy(&v, p, 8); crc = __crc32d(crc, v); }
+    for (; n; p++, n--) crc = __crc32b(crc, *p);
+#else
+    static uint32_t tab[256]; static int ready = 0;
+    if (!ready) {
+        for (uint32_t i = 0; i < 256; i++) { uint32_t c = i; for (int k = 0; k < 8; k++) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1; tab[i] = c; }
+        ready = 1;
+    }
+    for (; n; p++, n--) crc = tab[(crc ^ *p) & 0xff] ^ (crc >> 8);
+#endif
+    return ~crc;
+}
+
+static void be32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; }
+
+#define ADLER_BASE 65521u
+static uint32_t adler_row(const uint8_t *d, size_t n)
+{   /* Adler-32 of one row on its own (start value 1); blocks of 4096 bytes keep the weighted sum inside 32 bits */
+    uint32_t a = 1, b = 0;
+    while (n) {
+        uint32_t m = n > 4096 ? 4096 : (uint32_t)n, s = 0, w = 0;
+        for (uint32_t i = 0; i < m; i++) { s += d[i]; w += (m - i) * (uint32_t)d[i]; }
+        b = (uint32_t)((b + (uint64_t)m * a + w) % ADLER_BASE); a = (a + s) % ADLER_BASE;
+        d += m; n -= m;
+    }
+    return (b << 16) | a;
+}
+
+long png_size(int H, int W) { return 8 + 25 + 12 + 2 + (long)H * (5 + 1 + 3 * (long)W) + 4 + 12; }
+
+typedef struct { const float *x; uint8_t *rows; uint32_t *adler; float scale; int H, W, per; } png_job;
+
+static void png_part(void *ctx, int k)
+{
+    png_job *q = (png_job *)ctx;
+    int r0 = k * q->per, r1 = r0 + q->per < q->H ? r0 + q->per : q->H, W = q->W;
+    size_t rb = 1 + 3 * (size_t)W;
+    for (int r = r0; r < r1; r++) {
+        uint8_t *o = q->rows + (size_t)r * (5 + rb);
+        o[0] = (r == q->H - 1); o[1] = (uint8_t)(rb & 0xff); o[2] = (uint8_t)(rb >> 8); o[3] = (uint8_t)(~rb & 0xff); o[4] = (uint8_t)((~rb >> 8) & 0xff);
+        o[5] = 0;                               /* filter type 0 */
+        const float *s = q->x + (size_t)r * 3 * W; uint8_t *d = o + 6;
+        for (int j = 0; j < W; j++)
+            for (int c = 0; c < 3; c++) {       /* B G R -> R G B */
+                float v = s[3 * j + 2 - c] * q->scale;
+                v = v + 0.5f;
+                v = v < 0.f ? 0.f : (v > 255.f ? 255.f : v);
+                d[3 * j + c] = (uint8_t)v;
+            }
+        q->adler[r] = adler_row(o + 5, rb);
+    }
+}
+
+long png_rgb(const float *x, int H, int W, double scale, uint8_t *buf, int threads)
+{
+    size_t rb = 1 + 3 * (size_t)W;
+    if (H < 1 || W < 1 || rb > 65535) return 0;
+    uint32_t *ad = (uint32_t *)malloc(sizeof(uint32_t) * (size_t)H);
+    if (!ad) return 0;
+    static const uint8_t sig[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
+    uint8_t *p = buf;
+    memcpy(p, sig, 8); p += 8;
+    be32(p, 13); memcpy(p + 4, "IHDR", 4); be32(p + 8, (uint32_t)W); be32(p + 12, (uint32_t)H);
+    p[16] = 8; p[17] = 2; p[18] = 0; p[19] = 0; p[20] = 0;             /* 8 bit, RGB, deflate, no filter method, no interlace */
+    be32(p + 21, crc32_ieee(0, p + 4, 17)); p += 25;
+    size_t zlen = 2 + (size_t)H * (5 + rb) + 4;
+    be32(p, (uint32_t)zlen); memcpy(p + 4, "IDAT", 4);
+    uint8_t *z = p + 8;
+    z[0] = 0x78; z[1] = 0x01;                                          /* zlib header: deflate, 32K window, no preset */
+    if (threads < 1) threads = 1;
+    png_job q = {x, z + 2, ad, (float)scale, H, W, (H + threads - 1) / threads};
+    parallel_for(png_part, &q, (H + q.per - 1) / q.per, threads);
+    uint32_t a = 1, b = 0;                                             /* Adler-32 of all rows from the Adler-32 of each */
+    for (int r = 0; r < H; r++) {
+        uint32_t a2 = ad[r] & 0xffff, b2 = ad[r] >> 16;
+        b = (uint32_t)((b + b2 + (uint64_t)(rb % ADLER_BASE) * (a + ADLER_BASE - 1)) % ADLER_BASE);
+        a = (a + a2 + ADLER_BASE - 1) % ADLER_BASE;
+    }
+    free(ad);
+    be32(z + zlen - 4, (b << 16) | a);
+    be32(z + zlen, crc32_ieee(0, p + 4, 4 + zlen)); p = z + zlen + 4;
+    be32(p, 0); memcpy(p + 4, "IEND", 4); be32(p + 8, crc32_ieee(0, p + 4, 4)); p += 12;
+    return (long)(p - buf);
+}
+
 /* ---------------------------------------------------------------- linear sum assignment (rows <= columns)
  * The shortest augmenting path algorithm of scipy.optimize.linear_sum_assignment (Crouse 2016), step for step,
  * including which of several equally good columns is taken: the result is scipy's result.  With it scipy does
