@@ -66,8 +66,13 @@ class _Run:
         self.cv_threads = cv2.getNumThreads()
         cv2.setNumThreads(1)                            # one photo per core; OpenCV's own threads would only compete
         self.workers = [threading.Thread(target=self._work, daemon=True) for _ in range(max(1, min(threads, 2 * n)))]
-        for t in self.workers:
-            t.start()
+        try:
+            for t in self.workers:
+                t.start()
+        except BaseException:                           # not used then (see start): leave OpenCV as it was
+            self.err = RuntimeError("worker threads could not be started")
+            cv2.setNumThreads(self.cv_threads)
+            raise
 
     def _work(self):
         while True:
@@ -82,7 +87,7 @@ class _Run:
                         self.photos[i] = read_photo(os.path.join(self.dir, self.names[i]))
                     finally:
                         self.read_done[i].set()
-                else:
+                elif self.err is None:                  # after a failure the results are not used: do not compete
                     self.read_done[i].wait()
                     ph = self.photos[i]
                     if ph is not None and ph[0] is not None:
