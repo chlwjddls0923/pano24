@@ -15,7 +15,7 @@ __device__ __forceinline__ void cubic_w(float x, float* c) {   // cv2 interpolat
 
 extern "C" __global__ void render_acc(
     const unsigned char* __restrict__ img,    // (n, H, W, 3) uint8 BGR
-    const float* __restrict__ clip,           // (n, H, W, 3) 0/1
+    const unsigned char* __restrict__ clip,   // (n, H, W, 3) 0/1 (bytes: a quarter of the memory traffic of floats, same values)
     const float* __restrict__ ivig,           // (H, W) 1 / vignetting
     const float* __restrict__ wtab,           // (H, W) blend weight
     const float* __restrict__ R,              // (m, 9) row-major, photos in idx order
@@ -24,7 +24,7 @@ extern "C" __global__ void render_acc(
     const int* __restrict__ pid,              // (m,)  photo index into img/clip
     const float* __restrict__ tlat,           // (H*ss, 2) cos, sin of the latitude of every sub-row
     const float* __restrict__ tlon,           // (W*ss, 2) sin, cos of the longitude of every sub-column
-    int m, double f, int W, int ss,
+    int m, double f, int W, int ss, float zmin,
     float* __restrict__ num, float* __restrict__ den, float* __restrict__ cov, float* __restrict__ lb)
 {
     const int Wi = __W_IMG__, Hi = __H_IMG__;
@@ -34,6 +34,19 @@ extern "C" __global__ void render_acc(
     int H = W / 2;
     if (ox >= W || oy >= H) return;
     float an[3] = {0, 0, 0}, ad[3] = {0, 0, 0}, al[3] = {0, 0, 0}, ac = 0;
+    // photos that can reach this pixel at all: the pixel must lie inside the cone around the photo's optical axis
+    // that contains the whole photo (zmin = cos of its half diagonal plus a margin wider than the pixel).  One dot
+    // product per photo here instead of a full projection per photo and sub-sample below; the photos that pass go
+    // through exactly the same steps in the same order as before.
+    unsigned int cand = 0xffffffffu;
+    if (m <= 32) {
+        cand = 0;
+        float a0 = tlat[2 * (oy * ss)] * tlon[2 * (ox * ss)], a1 = tlat[2 * (oy * ss) + 1], a2 = tlat[2 * (oy * ss)] * tlon[2 * (ox * ss) + 1];
+        for (int k = 0; k < m; k++) {
+            const float* r = R + 9 * k;
+            if (a0 * r[2] + a1 * r[5] + a2 * r[8] > zmin) cand |= 1u << k;
+        }
+    }
     for (int sy = 0; sy < ss; sy++) {
         int v = oy * ss + sy;
         float cla = tlat[2 * v], sla = tlat[2 * v + 1];
@@ -42,6 +55,7 @@ extern "C" __global__ void render_acc(
             float sl = tlon[2 * u], cl = tlon[2 * u + 1];
             float d0 = cla * sl, d1 = sla, d2 = cla * cl;
             for (int k = 0; k < m; k++) {
+                if (m <= 32 && !((cand >> k) & 1u)) continue;
                 const float* r = R + 9 * k;
                 float c0 = d0 * r[0] + d1 * r[3] + d2 * r[6];
                 float c1 = d0 * r[1] + d1 * r[4] + d2 * r[7];
@@ -55,7 +69,7 @@ extern "C" __global__ void render_acc(
                 float fx = (X & (TAB - 1)) * (1.f / TAB), fy = (Y & (TAB - 1)) * (1.f / TAB);
                 int p = pid[k];
                 const unsigned char* I = img + (size_t)p * Hi * Wi * 3;
-                const float* C = clip + (size_t)p * Hi * Wi * 3;
+                const unsigned char* C = clip + (size_t)p * Hi * Wi * 3;
                 // colour: bicubic of (u8 / vig) / gain
                 float wx[4], wy[4]; cubic_w(fx, wx); cubic_w(fy, wy);
                 float col[3] = {0, 0, 0};
@@ -77,8 +91,8 @@ extern "C" __global__ void render_acc(
                 float w = fmaxf(wt, 1e-4f) * gw[k];
                 ac += 1.f;
                 for (int ch = 0; ch < 3; ch++) {
-                    float cm = w00 * C[((size_t)iy * Wi + ix) * 3 + ch] + w01 * C[((size_t)iy * Wi + x1) * 3 + ch]
-                             + w10 * C[((size_t)y1 * Wi + ix) * 3 + ch] + w11 * C[((size_t)y1 * Wi + x1) * 3 + ch];
+                    float cm = w00 * (float)C[((size_t)iy * Wi + ix) * 3 + ch] + w01 * (float)C[((size_t)iy * Wi + x1) * 3 + ch]
+                             + w10 * (float)C[((size_t)y1 * Wi + ix) * 3 + ch] + w11 * (float)C[((size_t)y1 * Wi + x1) * 3 + ch];
                     float wv = cm < 0.01f ? w : 0.f;
                     an[ch] += col[ch] * wv; ad[ch] += wv;
                     if (cm > 0.5f) al[ch] = fmaxf(al[ch], col[ch]);
@@ -87,7 +101,15 @@ extern "C" __global__ void render_acc(
         }
     }
     size_t o = (size_t)oy * W + ox;
-    for (int ch = 0; ch < 3; ch++) { num[3 * o + ch] = an[ch]; den[3 * o + ch] = ad[ch]; lb[3 * o + ch] = al[ch]; }
+    // the colour itself (render.finish: num / max(den, 1e-9) where den > 1e-5, else 0) and the 'known' flags as bytes
+    // in the first bytes of den: one division pass less on the CPU and a quarter less to copy back
+    unsigned char* kn = (unsigned char*)den;
+    for (int ch = 0; ch < 3; ch++) {
+        bool k = ad[ch] > 1e-5f;
+        num[3 * o + ch] = k ? an[ch] / fmaxf(ad[ch], 1e-9f) : 0.f;
+        kn[3 * o + ch] = k ? 1 : 0;
+        lb[3 * o + ch] = al[ch];
+    }
     cov[o] = ac;
 }
 // ---------------------------------------------------------------- direct alignment (dense.eval_candidates)

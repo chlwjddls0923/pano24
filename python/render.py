@@ -3,6 +3,8 @@ import numpy as np
 import cv2
 from concurrent.futures import ThreadPoolExecutor
 from blas_threads import threadpool_limits
+import native
+from native import ptr
 import threading
 from geom import *
 
@@ -15,11 +17,26 @@ def dirs_cached(W, H):
     return _DIRS[(W, H)]
 
 
+_FP = {}
+
+
+def _footprint_rays(f):
+    """Camera rays of a 40 x 30 grid over the photo (the same for every photo of a set: kept per focal length)."""
+    f = float(f)
+    rays = _FP.get(f)
+    if rays is None:                            # several threads may get here at once: each returns its own result
+        xs = np.linspace(0, W_IMG - 1, 40); ys = np.linspace(0, H_IMG - 1, 30)
+        gx, gy = np.meshgrid(xs, ys)
+        rays = pix_to_bearing(np.stack([gx.ravel(), gy.ravel()], 1), f)
+        if len(_FP) > 16:
+            _FP.clear()
+        _FP[f] = rays
+    return rays
+
+
 def footprint_rows(R, f, H, margin_deg=2.0):
     """Row range of the ERP (height H) touched by a photo with rotation R."""
-    xs = np.linspace(0, W_IMG - 1, 40); ys = np.linspace(0, H_IMG - 1, 30)
-    gx, gy = np.meshgrid(xs, ys)
-    d = pix_to_bearing(np.stack([gx.ravel(), gy.ravel()], 1), f) @ R.T
+    d = _footprint_rays(f) @ R.T
     lat = np.degrees(np.arcsin(np.clip(d[:, 1], -1, 1)))
     lo, hi = lat.min() - margin_deg, lat.max() + margin_deg
     # a photo that contains a pole reaches +-90
@@ -36,9 +53,7 @@ def footprint_cols(R, f, W, margin_deg=2.0):
     The whole width if the photo contains a pole."""
     if _contains_dir(R, f, np.array([0, 1.0, 0])) or _contains_dir(R, f, np.array([0, -1.0, 0])):
         return [(0, W)]
-    xs = np.linspace(0, W_IMG - 1, 40); ys = np.linspace(0, H_IMG - 1, 30)
-    gx, gy = np.meshgrid(xs, ys)
-    d = pix_to_bearing(np.stack([gx.ravel(), gy.ravel()], 1), f) @ R.T
+    d = _footprint_rays(f) @ R.T
     lon = np.degrees(np.arctan2(d[:, 0], d[:, 2]))
     # smallest arc containing all longitudes: centre on the optical axis
     c = np.degrees(np.arctan2(R[0, 2], R[2, 2]))
@@ -106,15 +121,47 @@ def weight_map(x, y, kind="linear", power=1.0, f=None):
     return w
 
 
-def prep_photo(img_u8):
-    """uint8 BGR photo -> (devignetted float32 image, per-pixel 'unreliable' mask, per-channel clip mask)."""
-    sat = (img_u8.max(2) >= 250)
+def clip_mask(img_u8):
+    """Per-channel mask (float32) of the clipped values of a photo, grown by CLIP_DILATE."""
     clip = (img_u8 >= CLIP_LEVEL).astype(np.uint8)
     if CLIP_DILATE > 1:
         clip = cv2.dilate(clip, np.ones((CLIP_DILATE, CLIP_DILATE), np.uint8))
-    clip = clip.astype(np.float32)
+    return clip.astype(np.float32)
+
+
+def prep_photo(img_u8):
+    """uint8 BGR photo -> (devignetted float32 image, per-pixel 'unreliable' mask, per-channel clip mask)."""
+    sat = (img_u8.max(2) >= 250)
     lin = img_u8.astype(np.float32) / VIG[..., None]
-    return lin, sat, clip
+    return lin, sat, clip_mask(img_u8)
+
+
+def prep_all(img_u8):
+    """prep_photo and gain_inputs of one photo: (lin, sat, clip, (small, bad)).  With the C library the per-pixel
+    parts are one pass (same values) and clip is None: only the CPU render reads it, see LazyClips."""
+    if native.LIB is not None and img_u8.dtype == np.uint8 and img_u8.shape == (H_IMG, W_IMG, 3) and VIG.shape == (H_IMG, W_IMG):
+        im = np.ascontiguousarray(img_u8)
+        lin = np.empty((H_IMG, W_IMG, 3), np.float32); sat = np.empty((H_IMG, W_IMG), np.uint8); dark = np.empty((H_IMG, W_IMG), np.uint8)
+        native.LIB.prep_photo(ptr(im), ptr(VIG), ptr(lin), ptr(sat), ptr(dark), H_IMG * W_IMG)
+        small = cv2.GaussianBlur(lin, (0, 0), 1.5)
+        bad = cv2.dilate(sat, np.ones((5, 5), np.uint8))
+        return lin, sat.view(np.bool_), None, (small, np.maximum(bad, dark).astype(np.float32))
+    lin, sat, clip = prep_photo(img_u8)
+    return lin, sat, clip, gain_inputs(lin, sat)
+
+
+class LazyClips:
+    """clips[i] for render_erp: the masks that prep_all left out are made when (if) they are read."""
+    def __init__(self, imgs, clips):
+        self.imgs = imgs; self.clips = list(clips)
+
+    def __len__(self):
+        return len(self.clips)
+
+    def __getitem__(self, i):
+        if self.clips[i] is None:
+            self.clips[i] = clip_mask(self.imgs[i])
+        return self.clips[i]
 
 
 _WTAB = {}
@@ -139,6 +186,32 @@ def gain_inputs(lin, sat):
     bad = cv2.dilate(sat.astype(np.uint8), np.ones((5, 5), np.uint8))
     dark = (lin.max(2) < 12).astype(np.uint8)
     return small, np.maximum(bad, dark).astype(np.float32)
+
+
+GAINS_NATIVE = True
+
+
+def _gain_sums_native(Rs, f, idx, W, H, pre, coslat, threads):
+    """The layers and pair sums of estimate_gains in one C call (native.c gain_sums).  None: use the numpy code."""
+    m = len(idx)
+    if m < 2:
+        return []
+    box = np.empty((m, 4), np.int32)
+    for a, i in enumerate(idx):
+        v0, v1 = footprint_rows(Rs[i], f, H)
+        cs = footprint_cols(Rs[i], f, W)
+        box[a] = (v0, v1) + (cs[0] if len(cs) == 1 else (0, W))
+    keep = [(np.ascontiguousarray(pre[i][0], np.float32), np.ascontiguousarray(pre[i][1], np.float32)) for i in idx]
+    if any(s.shape != (H_IMG, W_IMG, 3) or b.shape != (H_IMG, W_IMG) for s, b in keep):
+        return None
+    small = np.array([s.ctypes.data for s, _ in keep], np.uint64); bad = np.array([b.ctypes.data for _, b in keep], np.uint64)
+    R32 = np.ascontiguousarray(np.stack([np.asarray(Rs[i]) for i in idx]).astype(np.float32).reshape(m, 9))
+    dirs = np.ascontiguousarray(dirs_cached(W, H), np.float32); cl = np.ascontiguousarray(coslat.ravel(), np.float32)
+    npair = m * (m - 1) // 2
+    wsum = np.empty(npair); si = np.empty((npair, 3)); sj = np.empty((npair, 3))
+    if native.LIB.gain_sums(m, ptr(R32), float(f), ptr(small), ptr(bad), ptr(box), ptr(dirs), ptr(cl), W, H, ptr(wsum), ptr(si), ptr(sj), int(threads)):
+        return None
+    return [None if w < 0 else (float(w), si[p], sj[p]) for p, w in enumerate(wsum)]
 
 
 def estimate_gains(lins, sats, Rs, f, idx=None, W=1024, lam=1e-3, threads=6, pre=None):
@@ -179,10 +252,12 @@ def estimate_gains(lins, sats, Rs, f, idx=None, W=1024, lam=1e-3, threads=6, pre
         wm = (m * coslat[v0:v1])[..., None]
         return wsum, (ci * wm).sum((0, 1)), (cj * wm).sum((0, 1))
     pairs = [(idx[a], idx[b_]) for a in range(len(idx)) for b_ in range(a + 1, len(idx))]
-    with threadpool_limits(1, user_api="blas"):
-        with ThreadPoolExecutor(threads) as ex:
-            layers = dict(zip(idx, ex.map(layer, idx)))
-            sums = list(ex.map(pair, pairs))     # pairs are independent; collected in the original order
+    sums = _gain_sums_native(Rs, f, idx, W, H, pre, coslat, threads) if (GAINS_NATIVE and native.LIB is not None and pre is not None and W_IMG == 864 and H_IMG == 648) else None
+    if sums is None:
+        with threadpool_limits(1, user_api="blas"):
+            with ThreadPoolExecutor(threads) as ex:
+                layers = dict(zip(idx, ex.map(layer, idx)))
+                sums = list(ex.map(pair, pairs))     # pairs are independent; collected in the original order
     A = []; rhs = [[], [], []]; wts = []
     for (i, j), r in zip(pairs, sums):
         if r is None:
@@ -207,11 +282,18 @@ def estimate_gains(lins, sats, Rs, f, idx=None, W=1024, lam=1e-3, threads=6, pre
     return g
 
 
+FILL_NATIVE = True
+
+
 def fill_pushpull(val, wgt, thr=0.5, fill_only=False):
     """Smoothly fill pixels with wgt < thr from their surroundings (pyramid push-pull). Horizontal wrap.
     fill_only: the caller reads the result only where wgt == 0; there the finest level is just the
     up-sampled coarser level (alpha = 0), so its blend is skipped (same values at those pixels)."""
     H, W = val.shape
+    if fill_only and FILL_NATIVE and native.LIB is not None:
+        v = np.ascontiguousarray(val, np.float32); g = np.ascontiguousarray(wgt, np.float32); o = np.empty((H, W), np.float32)
+        if not native.LIB.pushpull_fill(ptr(v), ptr(g), H, W, float(thr), ptr(o)):
+            return o
     pad = W // 4
     v = np.concatenate([val[:, -pad:], val, val[:, :pad]], 1)
     w = np.concatenate([wgt[:, -pad:], wgt, wgt[:, :pad]], 1)
@@ -235,7 +317,25 @@ def fill_pushpull(val, wgt, thr=0.5, fill_only=False):
     return cur[:, pad:pad + W].astype(np.float32)
 
 
-def finish(num_f, den_f, lb_f, cov_f, stats=None, threads=6):
+def _percentile_known(x, known, q):
+    """np.percentile(x[known], q) for a float32 image: the two neighbouring order statistics come from a counting
+    selection in C (no copy of the known values, no partition), the interpolation is numpy's own single-precision
+    formula (checked against np.percentile on thousands of arrays).  Anything unusual: numpy itself."""
+    if native.LIB is not None and x.dtype == np.float32 and x.flags.c_contiguous and known.flags.c_contiguous:
+        cnt = int(np.count_nonzero(known))
+        if cnt >= 2:
+            vi = np.float32((cnt - 1) * np.true_divide(q, np.float32(100)))
+            k = int(np.floor(vi)); t = np.float32(vi - np.floor(vi))
+            lo = np.zeros(1, np.float32); hi = np.zeros(1, np.float32)
+            if native.LIB.kth_pair(ptr(x), ptr(known.view(np.uint8)), x.size, min(k, cnt - 2), ptr(lo), ptr(hi)) == cnt:
+                if k + 1 >= cnt:
+                    return np.float32(hi[0])
+                d = np.float32(hi[0] - lo[0])
+                return np.float32(hi[0] - d * (np.float32(1) - t)) if t >= 0.5 else np.float32(lo[0] + d * t)
+    return np.percentile(x[known], q)
+
+
+def finish(num_f, den_f, lb_f, cov_f, stats=None, threads=6, pre=None):
     """Weighted sums -> image, and filling of the pixels where every photo is clipped.
     1) pixels where only some channels are clipped keep the colour of the surroundings: the channel ratio
        (smooth even where brightness is not) is filled and multiplied by a measured channel;
@@ -243,8 +343,12 @@ def finish(num_f, den_f, lb_f, cov_f, stats=None, threads=6):
        so no colour cast).  Both are kept above the lower bound given by the clipped photos.
     Same arithmetic as the original full-frame code, but the per-pixel steps only touch the pixels to fill
     and the independent fills run in threads."""
-    H, W = den_f.shape[:2]
-    known = np.empty((H, W, 3), bool); out = np.empty((H, W, 3), np.float32)
+    if pre is not None:                         # the GPU kernel has already done the division (same single-precision steps)
+        out, known = pre
+        H, W = out.shape[:2]
+    else:
+        H, W = den_f.shape[:2]
+        known = np.empty((H, W, 3), bool); out = np.empty((H, W, 3), np.float32)
 
     def div(r0):
         r1 = min(r0 + 128, H)
@@ -252,12 +356,13 @@ def finish(num_f, den_f, lb_f, cov_f, stats=None, threads=6):
         known[r0:r1] = k
         out[r0:r1] = np.where(k, num_f[r0:r1] / np.maximum(den_f[r0:r1], 1e-9), 0)
     with ThreadPoolExecutor(threads) as ex:
-        list(ex.map(div, range(0, H, 128)))
+        if pre is None:
+            list(ex.map(div, range(0, H, 128)))
         n_fill = known.size - int(np.count_nonzero(known))
         if n_fill:
             kc = list(ex.map(lambda c: np.ascontiguousarray(known[..., c]), range(3)))
             oc = list(ex.map(lambda c: np.ascontiguousarray(out[..., c]), range(3)))
-            white = list(ex.map(lambda c: np.percentile(oc[c][kc[c]], 99.95) if kc[c].any() else 255.0, range(3)))
+            white = list(ex.map(lambda c: _percentile_known(oc[c], kc[c], 99.95) if kc[c].any() else 255.0, range(3)))
             idx = [np.flatnonzero(~kc[c]) for c in range(3)]         # per channel: pixels to fill
             lbv = [lb_f.reshape(-1, 3)[idx[c], c] for c in range(3)]
             hiv = [np.maximum(white[c], lbv[c]) for c in range(3)]
@@ -269,6 +374,18 @@ def finish(num_f, den_f, lb_f, cov_f, stats=None, threads=6):
                 m = kc[k].ravel()[idx[c]]                             # channel c unknown, channel k measured
                 if not m.any():
                     return None
+                if FILL_NATIVE and native.LIB is not None and H % 2 == 0 and W % 8 == 0:
+                    # the same mask, ratio and fill in C, without the full-size intermediate arrays
+                    kn = kc[c].view(np.uint8); kd = kc[k].view(np.uint8); num = oc[c]; den = oc[k]
+                    thr = float(0.85 * white[k])
+                    if native.LIB.ratio_count(ptr(den), ptr(kn), ptr(kd), H * W, thr) < 500:
+                        thr = 8.0
+                        if native.LIB.ratio_count(ptr(den), ptr(kn), ptr(kd), H * W, thr) < 100:
+                            return None
+                    rf = np.empty((H, W), np.float32)
+                    if not native.LIB.ratio_fill(ptr(num), ptr(den), ptr(kn), ptr(kd), H, W, thr, 0.5, ptr(rf)):
+                        ii = idx[c][m]
+                        return m, oc[k].ravel()[ii] * rf.ravel()[ii]
                 kk = kc[c] & kc[k]
                 # clipped pixels are bright: take the colour ratio from other bright pixels only
                 both = kk & (oc[k] > 0.85 * white[k])

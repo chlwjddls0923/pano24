@@ -9,7 +9,10 @@ LEVELS = (8, 4, 2, 1)
 
 
 class Pyramid:
-    def __init__(self, lins, sats, threads=6):
+    def __init__(self, lins, sats, threads=6, levels=None):
+        """levels: the pyramid levels that will be read (default all).  The others are not built: each costs a pass
+        over every photo, and this object is waited for when photos need direct alignment."""
+        LEVELS = tuple(s for s in globals()["LEVELS"] if levels is None or s in levels)
         self.n = len(lins)
         self.img = {s: [] for s in LEVELS}
         self.bad = {s: [] for s in LEVELS}
@@ -64,7 +67,12 @@ def reference_view(pyr, s, Rv, fv, w, h, src, Rs, f, gains):
     """Render the gain-normalised photos `src` into a virtual pinhole view (cam->world Rv, focal fv)."""
     rays = view_rays(fv, w, h).reshape(-1, 3)
     num = np.zeros((h * w, 3), np.float32); den = np.zeros(h * w, np.float32)
+    # a photo can only appear in the view if its axis is within (half diagonal of the photo + of the view) of the
+    # view's axis: the others are skipped before any per-ray work (they would end in `not ok.any()` below)
+    reach = np.cos(min(np.pi, np.arctan(np.hypot(W_IMG, H_IMG) / 2.0 / f) + np.arctan(np.hypot(w, h) / 2.0 / fv) + np.radians(2.0)))
     for i in src:
+        if float(Rs[i][:, 2] @ Rv[:, 2]) < reach:
+            continue
         c = rays @ (Rs[i].T @ Rv).T.astype(np.float32)          # ray in camera i
         z = c[:, 2]
         ok = z > 0.05
@@ -159,12 +167,17 @@ def make_virtual_view(G, slot_yaw, slot_pitch, f, s, margin_deg=8.0):
 
 def _pole_cands(G, pitch0, yaws, tilts_a, tilts_b):
     base = slot_rotation(G, 0.0, pitch0, 0.0)
-    return np.array([base @ expm(np.radians([a, b, 0.0])) @ rot_z(np.radians(y))
-                     for y in yaws for a in tilts_a for b in tilts_b])
+    # the same products as one call per candidate, in the same order (y outermost), without thousands of small calls
+    tilt = base @ expm(np.radians(np.array([[a, b, 0.0] for a in tilts_a for b in tilts_b])))
+    spin = np.array([rot_z(np.radians(y)) for y in yaws])
+    return (tilt[None] @ spin[:, None]).reshape(-1, 3, 3)
 
 
 def _slot_cands(G, yaw0, pitch0, dys, dps, drs):
-    return np.array([slot_rotation(G, yaw0 + dy, pitch0 + dp, dr) for dy in dys for dp in dps for dr in drs])
+    ry = np.array([rot_y(np.radians(yaw0 + dy)) for dy in dys]); rx = np.array([rot_x(np.radians(pitch0 + dp)) for dp in dps])
+    rz = np.array([rot_z(np.radians(dr)) for dr in drs])
+    R = (ry[:, None] @ rx[None])[:, :, None] @ rz[None, None]           # (yaw, pitch, roll) order of slot_rotation
+    return (G.T @ R).reshape(-1, 3, 3)
 
 
 class SlotView:
@@ -246,7 +259,6 @@ def pattern_search(fun_batch, c0, step, xtol, max_rounds=60, max_move=None):
 def refine(pyr, i, R0, src, Rs, f, gains, levels=(4, 2), T=20.0, stride={8: 1, 4: 1, 2: 1, 1: 2}, min_overlap=0.08, xtol_deg=0.003,
            method="powell", max_move=None, info=None, step_scale=0.12):
     """Local refinement of a rotation (coarse to fine) against the photos in `src`."""
-    from scipy.optimize import minimize       # imported in the background by stitch.py
     R = R0.copy()
     last = None
     for s in levels:
@@ -270,6 +282,7 @@ def refine(pyr, i, R0, src, Rs, f, gains, levels=(4, 2), T=20.0, stride={8: 1, 4
             px, cx = pattern_search(fb, c0, init_step, xtol_deg, max_move=max_move)
             R = R @ expm(np.radians(px)); last = float(cx)
             continue
+        from scipy.optimize import minimize
         res = minimize(fun, np.zeros(3), method="Powell",
                        options={"xtol": xtol_deg, "ftol": 1e-6, "maxfev": 400, "direc": np.eye(3) * init_step})
         if res.fun <= c0:

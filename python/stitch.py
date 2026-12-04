@@ -24,19 +24,23 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import malloc_tune                               # noqa: F401  before anything allocates: see malloc_tune.py
 from blas_threads import threadpool_limits      # before numpy: see blas_threads.py
 
 import numpy as np
 import cv2
 import threading
-# scipy.optimize / scipy.spatial take ~0.3 s to import and are first needed after feature matching: load them in the background
-threading.Thread(target=lambda: (__import__("scipy.optimize"), __import__("scipy.spatial")), daemon=True).start()
+import native as _native
+if _native.LIB is None:
+    # without the C library scipy is needed (assignment, k-d tree): ~0.3 s to import, first used after feature
+    # matching, so it is loaded in the background.  With the library nothing of scipy is used in a normal run.
+    threading.Thread(target=lambda: (__import__("scipy.optimize"), __import__("scipy.spatial")), daemon=True).start()
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from geom import *
-from register import extract_sift, match_desc, ransac_rotation_batch, bundle_adjust, kabsch
+from register import extract_sift, match_desc, match_pairs, quantize_desc, ransac_rotation_batch, bundle_adjust, kabsch
 from planfit import fit_plan, slot_distance, level_by_verticals, PLAN, R_NOM, POLE
-from render import prep_photo, estimate_gains, render_erp, gain_inputs, weight_table, dirs_cached
+from render import prep_photo, prep_all, LazyClips, estimate_gains, render_erp, gain_inputs, weight_table, dirs_cached
 import dense as dn
 import native
 from native import ptr
@@ -118,7 +122,18 @@ def feature_stage(imgs, cfg, after_match=None):
     cv2.setNumThreads(1)                                # one photo per core; OpenCV's own threads would only compete
     # most detailed photos first (JPEG size predicts the SIFT time), so that no core ends up alone with a slow one
     order = sorted(range(n), key=lambda i: -JPEG_BYTES.get(id(imgs[i]), 0))
-    done = dict(zip(order, pool.map(lambda i: extract_sift(cv2.cvtColor(imgs[i], cv2.COLOR_BGR2GRAY), contrast=cfg["sift_contrast"], nmax=cfg["sift_nmax"]), order)))
+    # sift_scale < 1: features from reduced photos (faster).  Photos with little texture (a small JPEG file) keep the
+    # full size: they are the ones that are hard to place, and they have few features to lose
+    full = cfg["sift_full_below_bytes"]
+    sc = lambda i: 1.0 if JPEG_BYTES.get(id(imgs[i]), 0) < full else cfg["sift_scale"]
+    done = dict(zip(order, pool.map(lambda i: extract_sift(cv2.cvtColor(imgs[i], cv2.COLOR_BGR2GRAY), contrast=cfg["sift_contrast"], nmax=cfg["sift_nmax"], scale=sc(i)), order)))
+    if cfg["sift_scale"] != 1.0 and cfg["sift_redo_below"] > 0:
+        # reduced photos lose fine features; photos that end up with few get the full-size extraction, so that the
+        # ones that are hard to place keep everything they had
+        few = [i for i in order if len(done[i][0]) < cfg["sift_redo_below"]]
+        if few:
+            done.update(zip(few, pool.map(lambda i: extract_sift(cv2.cvtColor(imgs[i], cv2.COLOR_BGR2GRAY), contrast=cfg["sift_contrast"], nmax=cfg["sift_nmax"]), few)))
+            log(f"features: {len(few)} photo(s) with few features extracted again at full size")
     feats = [done[i] for i in range(n)]
     cv2.setNumThreads(cv_threads)
     log("features per photo: min %d  median %d  max %d" % (min(len(f[0]) for f in feats), np.median([len(f[0]) for f in feats]), max(len(f[0]) for f in feats)))
@@ -126,8 +141,11 @@ def feature_stage(imgs, cfg, after_match=None):
     allpairs = list(itertools.combinations(range(n), 2))
     with threadpool_limits(1, user_api="blas"):        # one BLAS thread per worker, else they oversubscribe (Jetson)
         putative = {}
+        du8 = list(pool.map(lambda ft: quantize_desc(ft[1][:k]), feats)) if cfg["match_u8"] else None
         def match(pairs_, kk):
-            ms = list(pool.map(lambda ij: match_desc(feats[ij[0]][1][:kk], feats[ij[1]][1][:kk], ratio=cfg["ratio"]), pairs_))
+            ms = match_pairs(du8, pairs_, kk, ratio=cfg["ratio"], threads=cfg["threads"]) if du8 is not None else None
+            if ms is None:                              # no compiled library: similarity matrices with numpy
+                ms = list(pool.map(lambda ij: match_desc(feats[ij[0]][1][:kk], feats[ij[1]][1][:kk], ratio=cfg["ratio"]), pairs_))
             for (i, j), m in zip(pairs_, ms):
                 putative.pop((i, j), None)
                 if len(m) >= 6:
@@ -214,6 +232,9 @@ def global_poses(putative, pairs, f, n, cfg):
     return Rarr, f, placed, root, good
 
 
+GUIDED_THREADS = 6
+
+
 def guided_matches_native(feats, Rs, f, placed, radius, min_sim):
     nx, ny = int(W_IMG / radius) + 2, int(H_IMG / radius) + 2
     F = {}
@@ -225,15 +246,23 @@ def guided_matches_native(feats, Rs, f, placed, radius, min_sim):
             native.LIB.grid(ptr(xy), n, radius, nx, ny, ptr(st), ptr(it))
             F[i] = (xy, de, n, st, it)
     c95 = np.cos(np.radians(95.0)); obs = []
-    for i, j in itertools.combinations(placed, 2):
-        if i not in F or j not in F or Rs[i][:, 2] @ Rs[j][:, 2] < c95:
-            continue
-        xi, di, ni, _, _ = F[i]; xj, dj, nj, st, it = F[j]
-        M = np.ascontiguousarray(Rs[j].T @ Rs[i]); oi = np.empty(nj, np.int32); oj = np.empty(nj, np.int32)
-        m = native.LIB.guided(ptr(xi), ptr(di), ni, ptr(xj), ptr(dj), nj, ptr(st), ptr(it), nx, ny, ptr(M), f, CX, CY, W_IMG, H_IMG,
-                              radius, min_sim, ptr(oi), ptr(oj))
+    pl = [(i, j) for i, j in itertools.combinations(placed, 2) if i in F and j in F and not Rs[i][:, 2] @ Rs[j][:, 2] < c95]
+    if not pl:
+        return obs
+    # every pair in one C call (threads inside): hundreds of small calls from here would each hand the interpreter lock over
+    nph = max(F) + 1
+    adr = lambda k, dt=np.uint64: np.array([F[i][k].ctypes.data if i in F else 0 for i in range(nph)], dt)
+    xy, de, st, it = adr(0), adr(1), adr(3), adr(4)
+    cnt = np.array([F[i][2] if i in F else 0 for i in range(nph)], np.int32)
+    pi = np.array([p[0] for p in pl], np.int32); pj = np.array([p[1] for p in pl], np.int32)
+    M = np.ascontiguousarray(np.stack([Rs[j].T @ Rs[i] for i, j in pl]), np.float64)
+    out_off = np.zeros(len(pl), np.int32); out_off[1:] = np.cumsum(cnt[pj])[:-1]
+    tot = int(cnt[pj].sum()); oi = np.empty(tot, np.int32); oj = np.empty(tot, np.int32); out_m = np.zeros(len(pl), np.int32)
+    native.LIB.guided_pairs(ptr(xy), ptr(de), ptr(cnt), ptr(st), ptr(it), nx, ny, ptr(pi), ptr(pj), len(pl), ptr(M), f, CX, CY, W_IMG, H_IMG,
+                            radius, min_sim, ptr(out_off), ptr(oi), ptr(oj), ptr(out_m), GUIDED_THREADS)
+    for (i, j), o, m in zip(pl, out_off, out_m):
         if m >= 4:
-            obs.append((i, j, xi[oi[:m]], xj[oj[:m]], 1.0))
+            obs.append((i, j, F[i][0][oi[o:o + m]], F[j][0][oj[o:o + m]], 1.0))
     return obs
 
 
@@ -290,25 +319,31 @@ def run(images_dir, out_path, cfg, dump=None):
     log(f"{n} photos loaded")
     # the photos are prepared for blending in the background once matching is done (the pose steps that
     # follow run on one core); features come from the uint8 photos
-    prep_pool = ThreadPoolExecutor(max(cfg["threads"] - 1, 1)); prep_f = []
+    prep_pool = ThreadPoolExecutor(max(cfg["prep_threads"], 1)); prep_f = []
     def after_match():
         for h in HOOKS["after_match"]:
             try:
                 h(imgs)
             except Exception as e:              # e.g. GPU set-up: the CPU path does not need it
                 log(f"hook failed ({e!r}), continuing")
-        def prep_one(im):                       # photo for blending + its pose-independent inputs of the gain estimate
-            pr = prep_photo(im)
-            return pr + (gain_inputs(pr[0], pr[1]),)
-        prep_f.extend(prep_pool.submit(prep_one, im) for im in imgs)
+        if not cfg["prep_late"]:
+            start_prep()
+    def start_prep():
+        prep_f.extend(prep_pool.submit(prep_all, im) for im in imgs)   # photo for blending + inputs of the gain estimate
         prep_pool.submit(dirs_cached, 1024, 512)
     feats, putative, pairs, f = feature_stage(imgs, cfg, after_match=after_match)
+    if cfg["prep_late"]:
+        # only now: during the verification and re-matching every core is busy, and this work would slow them down;
+        # the pose steps that follow run on one core
+        start_prep()
     Rs, f, placed, root, good = global_poses(putative, pairs, f, n, cfg)
     pyr_f = None
+    # levels the direct alignment reads: 8 for the search, then the refinement (and polish) levels
+    pyr_levels = {8} | set(cfg["place_refine_levels"]) | (set(cfg["polish_levels"]) if cfg["polish_sweeps"] > 0 else set())
     if len(placed) < n:                         # some photos will need direct alignment: build its pyramid meanwhile
         def build_pyr():
             pp = [p.result() for p in prep_f]
-            return dn.Pyramid([p[0] for p in pp], [p[1] for p in pp], threads=cfg["threads"])
+            return dn.Pyramid([p[0] for p in pp], [p[1] for p in pp], threads=cfg["threads"], levels=pyr_levels)
         pyr_f = ThreadPoolExecutor(1).submit(build_pyr)
 
     # --- capture pattern
@@ -335,14 +370,14 @@ def run(images_dir, out_path, cfg, dump=None):
         G, assign, dist, _ = fit_plan(Rs, placed, G0=G)
 
     prep = [p.result() for p in prep_f]; prep_pool.shutdown()
-    lins = [p[0] for p in prep]; sats = [p[1] for p in prep]; clips = [p[2] for p in prep]; gin = [p[3] for p in prep]
+    lins = [p[0] for p in prep]; sats = [p[1] for p in prep]; clips = LazyClips(imgs, [p[2] for p in prep]); gin = [p[3] for p in prep]
     threading.Thread(target=weight_table, args=(cfg["weight_kind"], cfg["feather_power"], f), daemon=True).start()   # f is final
 
     # --- photos without usable features: direct alignment in the free slots
     unplaced = [i for i in range(n) if i not in placed]
     pyr = None
     if unplaced or cfg["polish_sweeps"] > 0:
-        pyr = pyr_f.result() if pyr_f is not None else dn.Pyramid(lins, sats, threads=cfg["threads"])
+        pyr = pyr_f.result() if pyr_f is not None else dn.Pyramid(lins, sats, threads=cfg["threads"], levels=pyr_levels)
     dense_placed = []
     while unplaced:
         if time_left() < cfg["min_step_s"]:
@@ -375,7 +410,7 @@ def run(images_dir, out_path, cfg, dump=None):
         if out_of_time:
             log(f"time budget: {len(unplaced)} photo(s) left out of the panorama:", [names[i] for i in unplaced])
             break
-        from scipy.optimize import linear_sum_assignment
+        linear_sum_assignment = native.linear_sum_assignment    # scipy's algorithm in C (scipy itself without the library)
         r, cidx = linear_sum_assignment(np.minimum(C, 1e6))
         if cfg["dense_batch_margin"] and len(unplaced) > 1:
             # place every confident assignment of this round at once (finite cost, clear margin to the
@@ -458,19 +493,31 @@ def run(images_dir, out_path, cfg, dump=None):
     st = {}
     erp = render_erp(lins, clips, Rp, f, gains, idx=placed, W=2048, ss=cfg["supersample"], power=cfg["feather_power"], kind=cfg["weight_kind"], threads=cfg["threads"],
                      gain_weight=cfg["gain_weight"], stats=st)
-    erp = erp * cfg["output_scale"]
-    out = np.clip(erp + 0.5, 0, 255).astype(np.uint8)
+    if native.LIB is not None and erp.dtype == np.float32 and erp.flags.c_contiguous:
+        out = np.empty(erp.shape, np.uint8)             # the two lines below in one pass over the image
+        native.LIB.to_u8(ptr(erp), erp.size, float(cfg["output_scale"]), ptr(out), 4)
+    else:
+        erp = erp * cfg["output_scale"]
+        out = np.clip(erp + 0.5, 0, 255).astype(np.uint8)
     assert out.shape == (1024, 2048, 3)
     save_png(out_path, out, fast=cfg["fast_png"])
     log(f"wrote {out_path}  (photos used {len(placed)}/{n}, uncovered {st['uncovered_fraction'] * 100:.3f}%, filled {st['filled_fraction'] * 100:.2f}%, hfov {f_to_hfov(f):.3f} deg)")
 
 
 CFG = dict(
-    sift_contrast=0.012, sift_nmax=4000, ratio=0.82,
+    sift_contrast=0.012, sift_nmax=2000, ratio=0.82,   # 2000 strongest features a photo (4000 before: checked on 250 sets, mean within 0.002, less to describe and match)
     # first matching pass with the strongest match_first features of every photo; photos it leaves unconnected and
     # pairs that look in overlapping directions (< match_redo_deg apart) without a verified match are matched
     # again with match_nmax features.  match_first=0: one pass with match_nmax for all pairs (previous behaviour)
     match_nmax=1000, match_first=500, match_redo_deg=75.0,
+    # uint8 descriptors and one threaded C call for all pairs (False: float similarity matrices, as before)
+    match_u8=True,
+    # features from photos reduced to 0.9 of their size: 19% fewer pixels for SIFT (the slowest step).  Checked on 250
+    # sets: mean quality within 0.002, no set more than 0.07 lower.  0.85 and 0.75 each lost a point on one set, and
+    # mixing sizes inside a set (the two options that follow, left off) lost 20 points on one: do not go further.
+    sift_scale=0.9, sift_redo_below=0, sift_full_below_bytes=0,
+    prep_late=True,
+    prep_threads=4,                 # background preparation of the photos for blending (while the poses are computed)
     hfov_grid=[72, 73, 74, 75, 76, 77], ransac_px=2.5, ransac_iters=400, min_inliers=8,
     min_tree_edge=12, tree_consistency_deg=4.0, max_slot_dist_deg=10.5,
     guided=[(3.0, 0.75), (1.5, 0.7)], huber_px=1.5,

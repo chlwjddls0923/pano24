@@ -49,6 +49,13 @@ def cuDevicePrimaryCtxRetain(dev):
     return (_lib().cuDevicePrimaryCtxRetain(byref(c), int(dev)), c.value)
 
 
+def cuDevicePrimaryCtxRelease(dev):
+    L = _lib()
+    f = getattr(L, "cuDevicePrimaryCtxRelease_v2", None) or L.cuDevicePrimaryCtxRelease
+    f.argtypes = [c_int]; f.restype = c_int
+    return (f(int(dev)),)
+
+
 def cuCtxSetCurrent(ctx):
     return (_lib().cuCtxSetCurrent(ctx),)
 

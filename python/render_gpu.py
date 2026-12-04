@@ -25,6 +25,8 @@ import render as rd
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GPU_WAIT_S = 20.0          # longest wait for GPU set-up / upload / the final render before the CPU takes over
+RELEASE_AFTER_RENDER = os.environ.get("PANO_GPU_RELEASE", "1") != "0"
+OUT_W = 2048              # width of the panorama the output buffers are prepared for
 
 SRC = open(os.path.join(os.path.dirname(HERE), "c", "kernels.cu"), encoding="utf-8").read()      # CUDA kernels
 
@@ -91,6 +93,7 @@ class GPURender:
         self.up = threading.Event(); self.n = 0
         self.started = False; self.upload_started = False
         self.gave_up = False                    # set after a timeout: no further waiting, the CPU path is used
+        self.closed = False                     # set by shutdown(): the GPU has been given back
         self.lock = threading.Lock()            # one GPU user at a time (direct-alignment searches run in 6 threads)
 
     # ---------------------------------------------------------------- setup (background)
@@ -110,6 +113,7 @@ class GPURender:
             _ck(cu.cuInit(0))
             dev = _ck(cu.cuDeviceGet(0))
             self.ctx = _ck(cu.cuDevicePrimaryCtxRetain(dev))
+            self.dev = dev
             _ck(cu.cuCtxSetCurrent(self.ctx))
             mj = _ck(cu.cuDeviceGetAttribute(cu.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev))
             mn = _ck(cu.cuDeviceGetAttribute(cu.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev))
@@ -128,7 +132,7 @@ class GPURender:
             self.done.set()
 
     def ready(self):
-        if not self.started or self.gave_up:
+        if not self.started or self.gave_up or self.closed:
             return False
         if not self.done.wait(GPU_WAIT_S):
             self.gave_up = True
@@ -154,7 +158,7 @@ class GPURender:
             t = time.time()
             self.n = n = len(imgs_u8)
             px = H_IMG * W_IMG
-            self.d_img = self._alloc(n * px * 3); self.d_clip = self._alloc(n * px * 3 * 4)
+            self.d_img = self._alloc(n * px * 3); self.d_clip = self._alloc(n * px * 3)
             self.d_vig = self._alloc(px * 4); self.d_wtab = self._alloc(px * 4)
             ker = np.ones((rd.CLIP_DILATE, rd.CLIP_DILATE), np.uint8)
             for i in range(n):
@@ -163,9 +167,12 @@ class GPURender:
                 c = (im >= rd.CLIP_LEVEL).astype(np.uint8)
                 if rd.CLIP_DILATE > 1:
                     c = cv2.dilate(c, ker)
-                c = np.ascontiguousarray(c, np.float32)
-                _ck(self.cu.cuMemcpyHtoD(int(self.d_clip) + i * px * 12, c.ctypes.data, c.nbytes))
+                c = np.ascontiguousarray(c, np.uint8)
+                _ck(self.cu.cuMemcpyHtoD(int(self.d_clip) + i * px * 3, c.ctypes.data, c.nbytes))
             self._h2d(self.d_vig, np.float32(1.0) / rd.VIG.astype(np.float32))
+            # the output buffers of the usual panorama size, allocated here in the background instead of at render time
+            self.out_key = (OUT_W, OUT_W // 2)
+            self.d_out = [self._alloc(OUT_W * (OUT_W // 2) * k) for k in (12, 12, 4, 12)]
             self.t["gpu_upload_s"] = time.time() - t
         except Exception as e:
             self.err = repr(e)
@@ -177,6 +184,9 @@ class GPURender:
         threading.Thread(target=self.upload, args=(imgs_u8,), daemon=True).start()
 
     def usable(self):
+        if self.closed:
+            self.err = self.err or "GPU already released"
+            return False
         if not self.upload_started:
             self.err = self.err or "upload not started"
             return False
@@ -187,6 +197,23 @@ class GPURender:
             self.err = self.err or f"photo upload did not finish within {GPU_WAIT_S} s"
             return False
         return self.err is None and self.n > 0
+
+    def shutdown(self):
+        try:
+            t = time.time()
+            with self.lock:
+                cu = self.cu
+                cu.cuCtxSetCurrent(self.ctx)
+                for name in ("d_img", "d_clip", "d_vig", "d_wtab"):
+                    if getattr(self, name, None) is not None:
+                        cu.cuMemFree(getattr(self, name)); setattr(self, name, None)
+                for d in getattr(self, "d_out", None) or []:
+                    cu.cuMemFree(d)
+                self.d_out = None
+                cu.cuDevicePrimaryCtxRelease(self.dev)
+            self.t["gpu_release_s"] = time.time() - t
+        except Exception as e:                  # only a saving of time at exit
+            self.t["gpu_release_error"] = repr(e)
 
     # ---------------------------------------------------------------- render
     def accumulate(self, Rs, f, gains, idx, W, ss, power, kind, gain_weight):
@@ -205,21 +232,28 @@ class GPURender:
         small = [self._alloc(a.nbytes) for a in (Rm, ginv, gw, pid, tlat, tlon)]
         for d, a in zip(small, (Rm, ginv, gw, pid, tlat, tlon)):
             self._h2d(d, a)
-        d_num = self._alloc(H * W * 12); d_den = self._alloc(H * W * 12); d_cov = self._alloc(H * W * 4); d_lb = self._alloc(H * W * 12)
+        ready_made = getattr(self, "out_key", None) == (W, H) and getattr(self, "d_out", None)
+        if ready_made:
+            d_num, d_den, d_cov, d_lb = self.d_out
+        else:
+            d_num = self._alloc(H * W * 12); d_den = self._alloc(H * W * 12); d_cov = self._alloc(H * W * 4); d_lb = self._alloc(H * W * 12)
+        # cos(half diagonal of a photo + 1 degree): outside this cone around its axis a photo cannot cover a pixel
+        zmin = float(np.cos(np.arctan(np.hypot(W_IMG - 1, H_IMG - 1) / 2.0 / float(f)) + np.radians(1.0)))
         import ctypes
         vals = [ctypes.c_uint64(int(self.d_img)), ctypes.c_uint64(int(self.d_clip)), ctypes.c_uint64(int(self.d_vig)),
                 ctypes.c_uint64(int(self.d_wtab))] + [ctypes.c_uint64(int(d)) for d in small] + \
-               [ctypes.c_int(m), ctypes.c_double(float(f)), ctypes.c_int(W), ctypes.c_int(ss)] + \
+               [ctypes.c_int(m), ctypes.c_double(float(f)), ctypes.c_int(W), ctypes.c_int(ss), ctypes.c_float(zmin)] + \
                [ctypes.c_uint64(int(d)) for d in (d_num, d_den, d_cov, d_lb)]
         ptrs = (ctypes.c_void_p * len(vals))(*[ctypes.addressof(v) for v in vals])
         bx, by = 32, 8
         _ck(cu.cuLaunchKernel(self.fn, (W + bx - 1) // bx, (H + by - 1) // by, 1, bx, by, 1, 0, self.stream, ctypes.addressof(ptrs), 0))
         _ck(cu.cuStreamSynchronize(self.stream))
         out = {}
-        for k, d, shp in (("num", d_num, (H, W, 3)), ("den", d_den, (H, W, 3)), ("cov", d_cov, (H, W)), ("lb", d_lb, (H, W, 3))):
-            a = np.empty(shp, np.float32)
+        for k, d, shp, dt in (("out", d_num, (H, W, 3), np.float32), ("known", d_den, (H, W, 3), np.uint8), ("cov", d_cov, (H, W), np.float32),
+                              ("lb", d_lb, (H, W, 3), np.float32)):
+            a = np.empty(shp, dt)
             _ck(cu.cuMemcpyDtoH(a.ctypes.data, d, a.nbytes)); out[k] = a
-        for d in small + [d_num, d_den, d_cov, d_lb]:
+        for d in small + ([] if ready_made else [d_num, d_den, d_cov, d_lb]):
             cu.cuMemFree(d)
         return out
 
@@ -230,7 +264,12 @@ class GPURender:
         with self.lock:
             a = self.accumulate(Rs, f, gains, idx, W, ss, power, kind, gain_weight)
         self.t["gpu_render_s"] = time.time() - t
-        return rd.finish(a["num"], a["den"], a["lb"], a["cov"], stats, max(threads, 1))
+        if RELEASE_AFTER_RENDER:
+            # the GPU is not needed any more: give its memory and the context back now, on a spare core, while the
+            # CPU finishes the image.  At exit the same work is done by the system and the process waits for it.
+            self.closed = True
+            threading.Thread(target=self.shutdown, daemon=True).start()
+        return rd.finish(None, None, a["lb"], a["cov"], stats, max(threads, 1), pre=(a["out"], a["known"].view(np.bool_)))
 
 
 if __name__ == "__main__":
